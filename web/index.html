@@ -1480,9 +1480,8 @@
         watch: {
             currentView(val) {
                 this.$nextTick(() => {
-                    if (this.$refs.mainContent) {
-                        this.$refs.mainContent.scrollTop = 0;
-                    }
+                    this.resetViewScroll();
+                    window.requestAnimationFrame(() => this.resetViewScroll());
                 });
                 if (this.isAuthenticated) {
                     this.refreshCurrentView();
@@ -1514,6 +1513,14 @@
             }
         },
         methods: {
+            resetViewScroll() {
+                if (this.$refs.mainContent) {
+                    this.$refs.mainContent.scrollTop = 0;
+                }
+                window.scrollTo(0, 0);
+                document.documentElement.scrollTop = 0;
+                document.body.scrollTop = 0;
+            },
             exportServersJSON() {
                 if (!this.sortedFilteredNodes || this.sortedFilteredNodes.length === 0) return;
 
