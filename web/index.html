@@ -489,6 +489,11 @@
                                         <div class="flex items-center mt-1.5 space-x-1.5">
                                             <span v-if="node.last_action_status === 'failed'" class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-rose-50 text-rose-700 border border-rose-200">FAIL</span>
                                             <span v-if="node.has_scheduled_tasks" class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">QUEUED</span>
+                                            <span v-if="node.task_progress" class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-700 border border-amber-200" :title="'Last progress: ' + formatTime(node.task_progress.last_seen)">
+                                                UPDATE {{ node.task_progress.status.toUpperCase() }} · {{ Math.floor(node.task_progress.elapsed_seconds / 60) }}m
+                                                <template v-if="node.task_progress.alert"> · ALERT</template>
+                                                <template v-if="Date.now() - new Date(node.task_progress.last_seen).getTime() > 120000"> · STALE</template>
+                                            </span>
                                             <span v-if="node.needs_reboot" class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-red-50 text-red-700 border border-red-200">REBOOT REQUIRED</span>
                                         </div>
                                         <div v-if="node.tags && node.tags.length > 0" class="flex items-center mt-1.5 space-x-1.5">
@@ -1519,6 +1524,12 @@
             if (this.isAuthenticated) {
                 this.refreshCurrentView();
             }
+            this._progressTimer = window.setInterval(() => {
+                if (this.isAuthenticated && !document.hidden) this.fetchNodes();
+            }, 30000);
+        },
+        beforeUnmount() {
+            window.clearInterval(this._progressTimer);
         },
         methods: {
             resetViewScroll() {

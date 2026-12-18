@@ -14,6 +14,8 @@ import hashlib
 import secrets
 import jwt
 import asyncio
+import fcntl
+from functools import wraps
 from pathlib import Path
 
 # --- CONFIGURACIÓN Y RUTAS ---
@@ -30,15 +32,17 @@ OFFLINE_THRESHOLD_DAYS = ""
 DATA_DIR = Path("/var/lib/orbit-server")
 NODES_DIR = DATA_DIR / "nodes"
 TASKS_DIR = DATA_DIR / "tasks"
+PROGRESS_DIR = DATA_DIR / "progress"
 SECURITY_LOG_FILE = DATA_DIR / "security_events.json"
 USERS_FILE = DATA_DIR / "users.json"
 
 VERSION_FILE = Path(__file__).resolve().parent / "VERSION"
-APP_VERSION = VERSION_FILE.read_text().strip() if VERSION_FILE.exists() else "1.0.0-beta.8"
+APP_VERSION = VERSION_FILE.read_text().strip() if VERSION_FILE.exists() else "1.0.0-beta.9"
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 NODES_DIR.mkdir(parents=True, exist_ok=True)
 TASKS_DIR.mkdir(parents=True, exist_ok=True)
+PROGRESS_DIR.mkdir(parents=True, exist_ok=True)
 
 RoleType = Literal["administrator", "operator", "user"]
 
@@ -177,8 +181,32 @@ def _load_tasks_file(node_id: str) -> List[Dict[str, Any]]:
 
 def _save_tasks_file(node_id: str, tasks: List[Dict[str, Any]]) -> None:
     tasks_file = TASKS_DIR / f"{node_id}.json"
-    with open(tasks_file, "w", encoding="utf-8") as f:
-        json.dump(tasks, f, indent=2, ensure_ascii=False)
+    _write_json_atomic(tasks_file, tasks)
+
+def _write_json_atomic(path: Path, data: Any) -> None:
+    temporary = path.with_name(path.name + ".tmp")
+    with open(temporary, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(temporary, path)
+    fd = os.open(str(path.parent), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def task_queue_transaction(function):
+    """Serialize short queue mutations across server workers."""
+    @wraps(function)
+    async def wrapped(*args, **kwargs):
+        with open(TASKS_DIR / ".queue.lock", "a") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                return await function(*args, **kwargs)
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    return wrapped
 
 def cleanup_old_results():
     if RESULTS_RETENTION_DAYS <= 0:
@@ -296,6 +324,13 @@ class TaskResult(BaseModel):
     task_id: str
     status: str = Field(..., pattern="^(success|failed)$")
     log: str
+
+class TaskProgress(BaseModel):
+    task_id: str
+    status: Literal["running", "slow", "stalled", "recovering", "recovered", "recovery_required"]
+    elapsed_seconds: int = Field(..., ge=0)
+    last_output_seconds_ago: int = Field(..., ge=0)
+    alert: bool = False
 
 class AdminTaskCreate(BaseModel):
     action: str = Field(..., pattern="^(update|reboot)$")
@@ -490,6 +525,7 @@ async def agent_report(node_id: str, report: NodeReport):
     return {"status": "ok", "message": "Report saved successfully"}
 
 @app.get("/api/v1/agent/{node_id}/tasks", dependencies=[Depends(verify_agent_token)])
+@task_queue_transaction
 async def agent_get_tasks(node_id: str):
     all_tasks = _load_tasks_file(node_id)
     if not all_tasks:
@@ -500,6 +536,11 @@ async def agent_get_tasks(node_id: str):
     tasks_pending = []
     
     for task in all_tasks:
+        # A result may have been saved before a server interruption prevented
+        # the corresponding queue removal.
+        if (TASKS_DIR / f"{node_id}_{task['task_id']}_result.json").exists():
+            continue
+        tasks_pending.append(task)
         scheduled_raw = task.get("scheduled_at")
         if not scheduled_raw:
             tasks_to_execute.append(task)
@@ -514,7 +555,7 @@ async def agent_get_tasks(node_id: str):
             if now >= scheduled_time:
                 tasks_to_execute.append(task)
             else:
-                tasks_pending.append(task)
+                continue
         except Exception:
             tasks_to_execute.append(task)
                 
@@ -522,13 +563,48 @@ async def agent_get_tasks(node_id: str):
     return {"tasks": tasks_to_execute}
 
 @app.post("/api/v1/agent/{node_id}/results", dependencies=[Depends(verify_agent_token)])
+@task_queue_transaction
 async def agent_task_result(node_id: str, result: TaskResult):
+    try:
+        if str(uuid.UUID(result.task_id)) != result.task_id:
+            raise ValueError()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid task ID")
     log_path = TASKS_DIR / f"{node_id}_{result.task_id}_result.json"
-    with open(log_path, "w", encoding="utf-8") as f:
-        json.dump(_dump_model(result), f, indent=2, default=str, ensure_ascii=False)
-        
+    tasks = _load_tasks_file(node_id)
+    if not log_path.exists():
+        # A task may have been cancelled after the agent retrieved it.
+        # Accept its result so the agent can clear its durable journal.
+        _write_json_atomic(log_path, _dump_model(result))
+    # Save the result first. Repeated submissions acknowledge the original result.
+    remaining = [t for t in tasks if t.get("task_id") != result.task_id]
+    if len(remaining) != len(tasks):
+        _save_tasks_file(node_id, remaining)
+    progress_path = PROGRESS_DIR / f"{node_id}.json"
+    if progress_path.exists():
+        try:
+            progress = json.loads(progress_path.read_text(encoding="utf-8"))
+            if progress.get("task_id") == result.task_id and progress.get("status") != "recovery_required":
+                progress_path.unlink()
+        except (OSError, ValueError):
+            pass
     cleanup_old_results()
     return {"status": "acknowledged"}
+
+@app.post("/api/v1/agent/{node_id}/progress", dependencies=[Depends(verify_agent_token)])
+@task_queue_transaction
+async def agent_task_progress(node_id: str, progress: TaskProgress):
+    try:
+        if str(uuid.UUID(node_id)) != node_id or str(uuid.UUID(progress.task_id)) != progress.task_id:
+            raise ValueError()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid identifier")
+    if not any(t.get("task_id") == progress.task_id for t in _load_tasks_file(node_id)):
+        raise HTTPException(status_code=404, detail="Task not found")
+    data = _dump_model(progress)
+    data["last_seen"] = datetime.now(timezone.utc).isoformat()
+    _write_json_atomic(PROGRESS_DIR / f"{node_id}.json", data)
+    return {"status": "ok"}
 
 # --- ENDPOINTS ADMIN / WEB (LECTURA: ADMINISTRATOR, OPERATOR, USER) ---
 
@@ -574,6 +650,12 @@ async def admin_get_nodes():
                 
                 tasks = _load_tasks_file(node_uuid)
                 node_data["has_scheduled_tasks"] = bool(tasks)
+                progress_file = PROGRESS_DIR / f"{node_uuid}.json"
+                if progress_file.exists():
+                    try:
+                        node_data["task_progress"] = json.loads(progress_file.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        pass
                 nodes.append(node_data)
         except Exception:
             pass
@@ -692,7 +774,11 @@ async def get_admin_config():
 # --- ENDPOINTS OPERATIVOS / TAREAS (ADMINISTRATOR Y OPERATOR) ---
 
 @app.delete("/api/v1/admin/nodes/{node_id}", dependencies=[Depends(require_role(["administrator", "operator"]))])
+@task_queue_transaction
 async def admin_decommission_node(node_id: str):
+    progress_file = PROGRESS_DIR / f"{node_id}.json"
+    if progress_file.exists():
+        progress_file.unlink()
     node_file = NODES_DIR / f"{node_id}.json"
     tasks_file = TASKS_DIR / f"{node_id}.json"
     
@@ -710,6 +796,7 @@ async def admin_decommission_node(node_id: str):
     return {"status": "decommissioned", "node_id": str(node_id)}
 
 @app.post("/api/v1/admin/nodes/{node_id}/schedule_task", dependencies=[Depends(require_role(["administrator", "operator"]))])
+@task_queue_transaction
 async def admin_schedule_task(node_id: str, task: AdminTaskCreate):
     all_tasks = _load_tasks_file(node_id)
     new_task = {
@@ -723,6 +810,7 @@ async def admin_schedule_task(node_id: str, task: AdminTaskCreate):
     return {"status": "scheduled", "task_id": new_task["task_id"]}
 
 @app.delete("/api/v1/admin/nodes/{node_id}/tasks/{task_id}", dependencies=[Depends(require_role(["administrator", "operator"]))], responses={404: {"description": "Task not found"}})
+@task_queue_transaction
 async def admin_delete_task(node_id: str, task_id: str):
     tasks = _load_tasks_file(node_id)
     initial_count = len(tasks)
@@ -735,6 +823,7 @@ async def admin_delete_task(node_id: str, task_id: str):
     return {"status": "cancelled"}
 
 @app.delete("/api/v1/admin/nodes/{node_id}/tasks", dependencies=[Depends(require_role(["administrator", "operator"]))])
+@task_queue_transaction
 async def admin_delete_all_node_tasks(node_id: str):
     tasks_file = TASKS_DIR / f"{node_id}.json"
     if tasks_file.exists():
@@ -742,6 +831,7 @@ async def admin_delete_all_node_tasks(node_id: str):
     return {"status": "all_tasks_cancelled"}
 
 @app.post("/api/v1/admin/tasks/bulk_cancel", dependencies=[Depends(require_role(["administrator", "operator"]))])
+@task_queue_transaction
 async def admin_bulk_cancel_tasks(payload: BulkCancelTasks):
     cancelled_count = 0
     tasks_by_node = {}
@@ -762,6 +852,7 @@ async def admin_bulk_cancel_tasks(payload: BulkCancelTasks):
     return {"status": "bulk_cancelled", "cancelled_count": cancelled_count}
 
 @app.post("/api/v1/admin/bulk/schedule_task", dependencies=[Depends(require_role(["administrator", "operator"]))])
+@task_queue_transaction
 async def admin_bulk_schedule_task(task: BulkTaskCreate):
     scheduled_str = task.scheduled_at.isoformat() if task.scheduled_at else None
     success_count = 0
