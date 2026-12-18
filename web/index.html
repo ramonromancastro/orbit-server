@@ -356,27 +356,42 @@
                     <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
                         <div class="bg-white rounded-xl shadow-sm border border-slate-200/80 p-6">
                             <h3 class="text-sm font-semibold uppercase tracking-wider text-slate-700 mb-4">Top Vulnerable Hosts</h3>
-                            <div class="relative h-64"><canvas id="updatesChart"></canvas></div>
+                            <div class="relative h-64">
+                                <canvas id="updatesChart" :style="{ visibility: chartEmptyMessages.updatesChart ? 'hidden' : 'visible' }"></canvas>
+                                <div v-if="chartEmptyMessages.updatesChart" class="absolute inset-0 flex items-center justify-center px-4 text-center text-sm text-slate-400" role="status">{{ chartEmptyMessages.updatesChart }}</div>
+                            </div>
                         </div>
 
                         <div class="bg-white rounded-xl shadow-sm border border-slate-200/80 p-6">
                             <h3 class="text-sm font-semibold uppercase tracking-wider text-slate-700 mb-4">Security Packages</h3>
-                            <div class="relative h-64 flex justify-center"><canvas id="securityTypeChart"></canvas></div>
+                            <div class="relative h-64 flex justify-center">
+                                <canvas id="securityTypeChart" :style="{ visibility: chartEmptyMessages.securityTypeChart ? 'hidden' : 'visible' }"></canvas>
+                                <div v-if="chartEmptyMessages.securityTypeChart" class="absolute inset-0 flex items-center justify-center px-4 text-center text-sm text-slate-400" role="status">{{ chartEmptyMessages.securityTypeChart }}</div>
+                            </div>
                         </div>
 
                         <div class="bg-white rounded-xl shadow-sm border border-slate-200/80 p-6">
                             <h3 class="text-sm font-semibold uppercase tracking-wider text-slate-700 mb-4">Operating Systems</h3>
-                            <div class="relative h-64 flex justify-center"><canvas id="osChart"></canvas></div>
+                            <div class="relative h-64 flex justify-center">
+                                <canvas id="osChart" :style="{ visibility: chartEmptyMessages.osChart ? 'hidden' : 'visible' }"></canvas>
+                                <div v-if="chartEmptyMessages.osChart" class="absolute inset-0 flex items-center justify-center px-4 text-center text-sm text-slate-400" role="status">{{ chartEmptyMessages.osChart }}</div>
+                            </div>
                         </div>
 
                         <div class="bg-white rounded-xl shadow-sm border border-slate-200/80 p-6">
                             <h3 class="text-sm font-semibold uppercase tracking-wider text-slate-700 mb-4">Agent Versions</h3>
-                            <div class="relative h-64 flex justify-center"><canvas id="agentChart"></canvas></div>
+                            <div class="relative h-64 flex justify-center">
+                                <canvas id="agentChart" :style="{ visibility: chartEmptyMessages.agentChart ? 'hidden' : 'visible' }"></canvas>
+                                <div v-if="chartEmptyMessages.agentChart" class="absolute inset-0 flex items-center justify-center px-4 text-center text-sm text-slate-400" role="status">{{ chartEmptyMessages.agentChart }}</div>
+                            </div>
                         </div>
 
                         <div class="bg-white rounded-xl shadow-sm border border-slate-200/80 p-6">
                             <h3 class="text-sm font-semibold uppercase tracking-wider text-slate-700 mb-4">Servers Tags</h3>
-                            <div class="relative h-64"><canvas id="tagsChart"></canvas></div>
+                            <div class="relative h-64">
+                                <canvas id="tagsChart" :style="{ visibility: chartEmptyMessages.tagsChart ? 'hidden' : 'visible' }"></canvas>
+                                <div v-if="chartEmptyMessages.tagsChart" class="absolute inset-0 flex items-center justify-center px-4 text-center text-sm text-slate-400" role="status">{{ chartEmptyMessages.tagsChart }}</div>
+                            </div>
                         </div>
                     </div>
 
@@ -450,6 +465,10 @@
                                     Schedule At
                                 </label>
                                 <input v-if="isBulkScheduled" type="datetime-local" v-model="bulkScheduleDate" class="text-xs border border-slate-200 rounded-lg p-1.5 bg-white text-slate-700">
+                                <label class="inline-flex items-center text-xs text-slate-600 cursor-pointer">
+                                    <input type="checkbox" v-model="bulkRebootAfterUpdate" class="rounded border-slate-300 text-indigo-600 mr-1.5">
+                                    Reboot after verified update
+                                </label>
 
                                 <button @click="bulkQuickScheduleAll" :disabled="(isBulkScheduled && !bulkScheduleDate)" class="bg-emerald-600 text-white px-3 py-1.5 rounded-lg text-xs font-medium hover:bg-emerald-700 disabled:opacity-40 transition shadow-sm">
                                     Update
@@ -495,6 +514,7 @@
                                                 <template v-if="Date.now() - new Date(node.task_progress.last_seen).getTime() > 120000"> · STALE</template>
                                             </span>
                                             <span v-if="node.needs_reboot" class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-red-50 text-red-700 border border-red-200">REBOOT REQUIRED</span>
+                                            <span v-if="node.needs_reboot === null" class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">REBOOT UNKNOWN</span>
                                         </div>
                                         <div v-if="node.tags && node.tags.length > 0" class="flex items-center mt-1.5 space-x-1.5">
                                             <span v-for="res in node.tags" class="px-1.5 py-0.5 text-[10px] font-semibold bg-slate-50 text-slate-700 border border-slate-200">{{ res }}</span>
@@ -657,6 +677,7 @@
                                         <span class="px-2 py-0.5 text-[10px] font-semibold uppercase rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
                                             {{ t.action }}
                                         </span>
+                                        <span v-if="t.requires_success_of" class="text-xs text-amber-700 ml-1">After verified update</span>
                                     </td>
                                     <td class="py-3.5 px-4 text-right space-x-2">
                                         <button @click="viewNodeFromFqdn(t.fqdn);" class="bg-indigo-600 text-white px-3 py-1.5 rounded-lg text-xs font-medium hover:bg-indigo-700 transition">Manage</button>
@@ -768,10 +789,10 @@
 
                         <div class="bg-white p-4 rounded-xl border border-slate-200/80 shadow-sm">
                             <div class="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">Reboot Status</div>
-                            <div class="text-sm font-semibold mt-1" :class="selectedNode.needs_reboot ? 'text-amber-600' : 'text-emerald-600'">
-                                {{ selectedNode.needs_reboot ? 'Reboot Required' : 'Up-to-date' }}
+                            <div class="text-sm font-semibold mt-1" :class="selectedNode.needs_reboot === null ? 'text-amber-600' : selectedNode.needs_reboot ? 'text-amber-600' : 'text-emerald-600'">
+                                {{ selectedNode.needs_reboot === null ? 'Unknown' : selectedNode.needs_reboot ? 'Reboot Required' : 'Up-to-date' }}
                             </div>
-                            <div class="text-xs text-slate-400 mt-0.5">{{ selectedNode.needs_reboot ? 'Pending kernel updates' : 'No restart needed' }}</div>
+                            <div class="text-xs text-slate-400 mt-0.5">{{ selectedNode.needs_reboot === null ? 'Reboot check unavailable' : selectedNode.needs_reboot ? 'Restart recommended' : 'No restart needed' }}</div>
                         </div>
                     </div>
 
@@ -801,6 +822,7 @@
                                         <span class="px-2 py-0.5 text-[10px] font-semibold uppercase rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
                                             {{ task.action }}
                                         </span>
+                                        <span v-if="task.requires_success_of" class="text-xs text-amber-700 ml-1">After verified update</span>
                                     </td>
                                     <td class="py-2.5 px-4 text-right">
                                         <button v-if="userRole !== 'user'" @click="cancelTask(task.task_id)" class="bg-amber-600 text-white px-3 py-1.5 rounded-lg text-xs font-medium hover:bg-amber-700 transition shadow-sm">Clear Queue</button>
@@ -821,6 +843,10 @@
                                     Schedule At
                                 </label>
                                 <input v-if="isScheduled" type="datetime-local" v-model="scheduleDate" class="text-xs border border-slate-200 rounded-lg p-1.5 bg-white text-slate-700">
+                                <label class="inline-flex items-center text-xs text-slate-600 cursor-pointer">
+                                    <input type="checkbox" v-model="rebootAfterUpdate" class="rounded border-slate-300 text-indigo-600 mr-1.5">
+                                    Reboot after verified update
+                                </label>
 
                                 <button v-if="selectedNode.available_updates && selectedNode.available_updates.length > 0"
                                         @click="scheduleUpdate(selectedPackages)"
@@ -1313,9 +1339,11 @@
                     osChart: null,
                     updatesChart: null,
                     agentChart: null,
-                    securityTypeChart: null
+                    securityTypeChart: null,
+                    tagsChart: null
                 },
                 nodes: [],
+                nodesLoadState: 'loading',
                 GlobalPackage: [],
                 securityEvents: [],
                 allScheduledTasks: [],
@@ -1327,6 +1355,8 @@
                 scheduleDate: '',
                 isBulkScheduled: false,
                 bulkScheduleDate: '',
+                rebootAfterUpdate: false,
+                bulkRebootAfterUpdate: false,
                 pendingTasks: [],
                 taskResults: [],
                 isModalOpen: false,
@@ -1339,6 +1369,23 @@
             }
         },
         computed: {
+            chartEmptyMessages() {
+                const common = !this.nodes.length
+                    ? (this.nodesLoadState === 'loading' ? 'Loading server data…'
+                        : this.nodesLoadState === 'error' ? 'Unable to load server data'
+                        : 'No servers registered yet')
+                    : null;
+                const hasUpdates = this.nodes.some(n => Array.isArray(n.available_updates) && n.available_updates.length > 0);
+                const hasUpdateData = this.nodes.some(n => Array.isArray(n.available_updates));
+                const updateEmpty = common || (hasUpdates ? null : hasUpdateData ? 'No pending updates to display' : 'Waiting for update data');
+                return {
+                    updatesChart: updateEmpty,
+                    securityTypeChart: updateEmpty,
+                    osChart: common || (this.nodes.some(n => n.os_version) ? null : 'Waiting for operating system data'),
+                    agentChart: common || (this.nodes.some(n => n.agent_version) ? null : 'Waiting for agent version data'),
+                    tagsChart: common || (this.nodes.some(n => Array.isArray(n.tags) && n.tags.length) ? null : 'No tags assigned')
+                };
+            },
             systemHealth() {
                 if (this.failedNodes.length > 0) {
                     return {
@@ -1518,6 +1565,9 @@
                         this.$nextTick(() => this.renderCharts());
                     }
                 }
+            },
+            nodesLoadState() {
+                if (this.currentView === 'dashboard') this.$nextTick(() => this.renderCharts());
             }
         },
         mounted() {
@@ -1584,7 +1634,7 @@
                         pendingUpdatesCount,
                         secUpdatesCount,
                         n.max_cvss || 0.0,
-                        n.needs_reboot ? 'Yes' : 'No',
+                        n.needs_reboot === null ? 'Unknown' : n.needs_reboot ? 'Yes' : 'No',
                         n.last_action_status || 'none'
                     ];
 
@@ -1690,6 +1740,7 @@
                 this.authToken = '';
                 this.username = '';
                 this.userRole = 'user';
+                this.nodesLoadState = 'loading';
                 this.nodes = [];
                 this.securityEvents = [];
                 this.allScheduledTasks = [];
@@ -1862,6 +1913,7 @@
                 this.isScheduled = false;
                 this.scheduleDate = '';
                 this.isBulkScheduled = false;
+                this.bulkRebootAfterUpdate = false;
                 this.bulkScheduleDate = '';
                 this.searchHostname = '';
 
@@ -1889,7 +1941,8 @@
                 } catch (e) { console.error(e); }
             },
             async bulkQuickScheduleAll() {
-                if (!confirm(`Are you sure you want to schedule ALL updates for the ${this.selectedNodeUuids.length} selected server(s)?`)) return;
+                const rebootInfo = this.bulkRebootAfterUpdate ? ' Servers will reboot after verified updates.' : '';
+                if (!confirm(`Are you sure you want to schedule ALL updates for the ${this.selectedNodeUuids.length} selected server(s)?${rebootInfo}`)) return;
 
                 const nodesToUpdate = this.nodes.filter(n => this.selectedNodeUuids.includes(n.uuid) && n.available_updates && n.available_updates.length > 0);
                 const sched = this.isBulkScheduled && this.bulkScheduleDate ? new Date(this.bulkScheduleDate).toISOString() : null;
@@ -1898,11 +1951,12 @@
                     const promises = nodesToUpdate.map(node => {
                         return this.apiFetch(`/api/v1/admin/nodes/${node.uuid}/schedule_task`, {
                             method: 'POST',
-                            body: { action: 'update', packages: node.available_updates.map(p => p.name), scheduled_at: sched }
+                            body: { action: 'update', packages: node.available_updates.map(p => p.name), scheduled_at: sched, reboot_on_success: this.bulkRebootAfterUpdate }
                         });
                     });
 
                     await Promise.all(promises);
+                    this.bulkRebootAfterUpdate = false;
                     this.resetSelection();
                     await this.fetchNodes();
                     await this.fetchAllScheduledTasks();
@@ -1963,11 +2017,15 @@
             async fetchNodes() {
                 try {
                     const res = await this.apiFetch('/api/v1/admin/nodes');
-                    if (res.ok) {
-                        const data = await res.json();
-                        this.nodes = data.nodes;
-                    }
-                } catch (e) { console.error(e); }
+                    if (!res.ok) throw new Error('Unable to load nodes');
+                    const data = await res.json();
+                    if (!Array.isArray(data.nodes)) throw new Error('Invalid nodes response');
+                    this.nodesLoadState = 'ready';
+                    this.nodes = data.nodes;
+                } catch (e) {
+                    this.nodesLoadState = 'error';
+                    console.error(e);
+                }
             },
             async decommissionServer(node) {
                 if (!confirm(`Are you sure you want to decommission server "${node.fqdn}" (${node.uuid})? All tasks and historical logs will be erased permanently.`)) return;
@@ -2160,6 +2218,7 @@
                 this.selectedNode = node;
                 this.currentView = 'details';
                 this.selectedPackages = [];
+                this.rebootAfterUpdate = false;
                 this.fetchNodeTasks();
                 this.fetchNodeResults();
             },
@@ -2184,17 +2243,19 @@
             async scheduleUpdate(pkgs) {
                 const targetCount = pkgs.length;
                 const timeInfo = this.isScheduled && this.scheduleDate ? `for ${this.scheduleDate}` : 'immediately';
-                if (!confirm(`Are you sure you want to schedule updates for ${targetCount} package(s) on ${this.selectedNode.fqdn} ${timeInfo}?`)) return;
+                const rebootInfo = this.rebootAfterUpdate ? ' The server will reboot after the update is verified.' : '';
+                if (!confirm(`Are you sure you want to schedule updates for ${targetCount} package(s) on ${this.selectedNode.fqdn} ${timeInfo}?${rebootInfo}`)) return;
 
                 const sched = this.isScheduled && this.scheduleDate ? new Date(this.scheduleDate).toISOString() : null;
                 try {
                     const res = await this.apiFetch(`/api/v1/admin/nodes/${this.selectedNode.uuid}/schedule_task`, {
                         method: 'POST',
-                        body: { action: 'update', packages: pkgs, scheduled_at: sched }
+                        body: { action: 'update', packages: pkgs, scheduled_at: sched, reboot_on_success: this.rebootAfterUpdate }
                     });
                     if (res.ok) {
                         this.selectedPackages = [];
                         this.isScheduled = false;
+                        this.rebootAfterUpdate = false;
                         await this.fetchNodeTasks();
                         await this.fetchNodes();
                         await this.fetchAllScheduledTasks();
@@ -2306,7 +2367,7 @@
                     });
 
                     const ctxOs = canvasOs.getContext('2d');
-                    if (ctxOs) {
+                    if (ctxOs && !this.chartEmptyMessages.osChart) {
                         this.chartInstances.osChart = new Chart(ctxOs, {
                             type: 'doughnut',
                             data: {
@@ -2385,7 +2446,7 @@
 
                     // --- 2. Renderizar el Gráfico Apilado (Stacked Bar) ---
                     const ctxVuln = canvasVuln.getContext('2d');
-                    this.chartInstances.updatesChart = new Chart(ctxVuln, {
+                    if (!this.chartEmptyMessages.updatesChart) this.chartInstances.updatesChart = new Chart(ctxVuln, {
                         type: 'bar',
                         data: {
                             labels: labels,
@@ -2481,7 +2542,7 @@
                     });
 
                     const ctxAgent = canvasAgent.getContext('2d');
-                    if (ctxAgent) {
+                    if (ctxAgent && !this.chartEmptyMessages.agentChart) {
                         this.chartInstances.agentChart = new Chart(ctxAgent, {
                             type: 'doughnut',
                             data: {
@@ -2564,7 +2625,7 @@
 
                     // --- RENDERIZADO DEL GRÁFICO (Este bloque queda igual) ---
                     const ctxSecType = canvasSecType.getContext('2d');
-                    if (ctxSecType) {
+                    if (ctxSecType && !this.chartEmptyMessages.securityTypeChart) {
                         this.chartInstances.securityTypeChart = new Chart(ctxSecType, {
                             type: 'doughnut',
                             data: {
@@ -2631,7 +2692,7 @@
                     <!-- } -->
 
                     const ctxTags = document.getElementById('tagsChart').getContext('2d');
-                    this.chartInstances.tagsChart = new Chart(ctxTags, {
+                    if (!this.chartEmptyMessages.tagsChart) this.chartInstances.tagsChart = new Chart(ctxTags, {
                         type: 'bar', // Usa 'bar' con indexAxis: 'y' para barras horizontales
                         data: {
                             labels: tagLabels,

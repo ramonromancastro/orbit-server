@@ -4,7 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from typing import Annotated, List, Optional, Any, Dict, Literal
+from typing import Annotated, List, Optional, Any, Dict, Literal, Set
 from datetime import datetime, timezone
 import json
 import os
@@ -37,7 +37,7 @@ SECURITY_LOG_FILE = DATA_DIR / "security_events.json"
 USERS_FILE = DATA_DIR / "users.json"
 
 VERSION_FILE = Path(__file__).resolve().parent / "VERSION"
-APP_VERSION = VERSION_FILE.read_text().strip() if VERSION_FILE.exists() else "1.0.0-beta.9"
+APP_VERSION = VERSION_FILE.read_text().strip() if VERSION_FILE.exists() else "1.0.0-beta.10"
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 NODES_DIR.mkdir(parents=True, exist_ok=True)
@@ -208,6 +208,53 @@ def task_queue_transaction(function):
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
     return wrapped
 
+def verified_dependency(node_id: str, parent_id: str) -> Optional[Dict[str, Any]]:
+    try:
+        if str(uuid.UUID(parent_id)) != parent_id:
+            return None
+        path = TASKS_DIR / f"{node_id}_{parent_id}_result.json"
+        result = json.loads(path.read_text(encoding="utf-8"))
+        targets = result.get("verified_targets")
+        if (result.get("status") == "success" and result.get("verified_update") is True
+                and result.get("package_manager") in ("apt-get", "dnf")
+                and isinstance(targets, dict) and targets
+                and all(isinstance(k, str) and isinstance(v, str) for k, v in targets.items())):
+            return result
+    except (OSError, ValueError, TypeError):
+        pass
+    return None
+
+def resolve_dependent_tasks(node_id: str, tasks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Skip conditional reboots after a recorded failure or unverified update."""
+    remaining = []
+    for task in tasks:
+        parent = task.get("requires_success_of")
+        if parent:
+            result_path = TASKS_DIR / f"{node_id}_{parent}_result.json"
+            if result_path.exists() and not verified_dependency(node_id, parent):
+                result = {"task_id": task["task_id"], "status": "failed",
+                          "log": "Conditional reboot skipped: update was not verified."}
+                path = TASKS_DIR / f"{node_id}_{task['task_id']}_result.json"
+                if not path.exists():
+                    _write_json_atomic(path, result)
+                continue
+        remaining.append(task)
+    return remaining
+
+def append_scheduled_task(tasks: List[Dict[str, Any]], task, scheduled_at: Optional[str]) -> str:
+    if task.reboot_on_success and task.action != "update":
+        raise HTTPException(status_code=400, detail="Conditional reboot requires an update")
+    task_id = str(uuid.uuid4())
+    tasks.append({"task_id": task_id, "action": task.action,
+                  "packages": task.packages or [], "scheduled_at": scheduled_at})
+    if task.reboot_on_success:
+        tasks.append({"task_id": str(uuid.uuid4()), "action": "reboot", "packages": [],
+                      "scheduled_at": scheduled_at, "requires_success_of": task_id})
+    return task_id
+
+def remove_tasks_and_dependents(tasks: List[Dict[str, Any]], ids: Set[str]) -> List[Dict[str, Any]]:
+    return [task for task in tasks if task.get("task_id") not in ids and task.get("requires_success_of") not in ids]
+
 def cleanup_old_results():
     if RESULTS_RETENTION_DAYS <= 0:
         return
@@ -324,6 +371,9 @@ class TaskResult(BaseModel):
     task_id: str
     status: str = Field(..., pattern="^(success|failed)$")
     log: str
+    verified_update: bool = False
+    package_manager: Optional[str] = None
+    verified_targets: Optional[Dict[str, str]] = None
 
 class TaskProgress(BaseModel):
     task_id: str
@@ -336,12 +386,14 @@ class AdminTaskCreate(BaseModel):
     action: str = Field(..., pattern="^(update|reboot)$")
     packages: Optional[List[str]] = []
     scheduled_at: Optional[datetime] = None 
+    reboot_on_success: bool = False
 
 class BulkTaskCreate(BaseModel):
     node_ids: List[str]
     action: str = Field(..., pattern="^(update|reboot)$")
     packages: Optional[List[str]] = []
     scheduled_at: Optional[datetime] = None
+    reboot_on_success: bool = False
 
 class BulkCancelTasks(BaseModel):
     items: List[dict]
@@ -527,8 +579,11 @@ async def agent_report(node_id: str, report: NodeReport):
 @app.get("/api/v1/agent/{node_id}/tasks", dependencies=[Depends(verify_agent_token)])
 @task_queue_transaction
 async def agent_get_tasks(node_id: str):
-    all_tasks = _load_tasks_file(node_id)
+    stored_tasks = _load_tasks_file(node_id)
+    all_tasks = resolve_dependent_tasks(node_id, stored_tasks)
     if not all_tasks:
+        if stored_tasks:
+            _save_tasks_file(node_id, all_tasks)
         return {"tasks": []}
         
     now = datetime.now(timezone.utc)
@@ -541,9 +596,16 @@ async def agent_get_tasks(node_id: str):
         if (TASKS_DIR / f"{node_id}_{task['task_id']}_result.json").exists():
             continue
         tasks_pending.append(task)
+        delivery_task = task
+        if task.get("requires_success_of"):
+            proof = verified_dependency(node_id, task["requires_success_of"])
+            if not proof:
+                continue
+            delivery_task = dict(task, package_manager=proof["package_manager"],
+                                 verified_targets=proof["verified_targets"])
         scheduled_raw = task.get("scheduled_at")
         if not scheduled_raw:
-            tasks_to_execute.append(task)
+            tasks_to_execute.append(delivery_task)
             continue
             
         try:
@@ -553,11 +615,11 @@ async def agent_get_tasks(node_id: str):
                 scheduled_time = scheduled_time.replace(tzinfo=timezone.utc)
                 
             if now >= scheduled_time:
-                tasks_to_execute.append(task)
+                tasks_to_execute.append(delivery_task)
             else:
                 continue
         except Exception:
-            tasks_to_execute.append(task)
+            tasks_to_execute.append(delivery_task)
                 
     _save_tasks_file(node_id, tasks_pending)
     return {"tasks": tasks_to_execute}
@@ -577,8 +639,8 @@ async def agent_task_result(node_id: str, result: TaskResult):
         # Accept its result so the agent can clear its durable journal.
         _write_json_atomic(log_path, _dump_model(result))
     # Save the result first. Repeated submissions acknowledge the original result.
-    remaining = [t for t in tasks if t.get("task_id") != result.task_id]
-    if len(remaining) != len(tasks):
+    remaining = resolve_dependent_tasks(node_id, [t for t in tasks if t.get("task_id") != result.task_id])
+    if remaining != tasks:
         _save_tasks_file(node_id, remaining)
     progress_path = PROGRESS_DIR / f"{node_id}.json"
     if progress_path.exists():
@@ -707,6 +769,7 @@ async def admin_get_all_scheduled_tasks():
                             "task_id": task.get("task_id"),
                             "action": task.get("action"),
                             "packages": task.get("packages", []),
+                            "requires_success_of": task.get("requires_success_of"),
                             "scheduled_at": task.get("scheduled_at")
                         })
         except Exception:
@@ -799,22 +862,16 @@ async def admin_decommission_node(node_id: str):
 @task_queue_transaction
 async def admin_schedule_task(node_id: str, task: AdminTaskCreate):
     all_tasks = _load_tasks_file(node_id)
-    new_task = {
-        "task_id": str(uuid.uuid4()),
-        "action": task.action,
-        "packages": task.packages or [],
-        "scheduled_at": task.scheduled_at.isoformat() if task.scheduled_at else None
-    }
-    all_tasks.append(new_task)
+    task_id = append_scheduled_task(all_tasks, task, task.scheduled_at.isoformat() if task.scheduled_at else None)
     _save_tasks_file(node_id, all_tasks)
-    return {"status": "scheduled", "task_id": new_task["task_id"]}
+    return {"status": "scheduled", "task_id": task_id}
 
 @app.delete("/api/v1/admin/nodes/{node_id}/tasks/{task_id}", dependencies=[Depends(require_role(["administrator", "operator"]))], responses={404: {"description": "Task not found"}})
 @task_queue_transaction
 async def admin_delete_task(node_id: str, task_id: str):
     tasks = _load_tasks_file(node_id)
     initial_count = len(tasks)
-    tasks = [t for t in tasks if t.get("task_id") != task_id]
+    tasks = remove_tasks_and_dependents(tasks, {task_id})
     
     if len(tasks) == initial_count:
         raise HTTPException(status_code=404, detail="Task not found")
@@ -845,7 +902,7 @@ async def admin_bulk_cancel_tasks(payload: BulkCancelTasks):
         tasks = _load_tasks_file(node_id)
         if tasks:
             initial_len = len(tasks)
-            tasks = [t for t in tasks if t.get("task_id") not in task_ids]
+            tasks = remove_tasks_and_dependents(tasks, set(task_ids))
             cancelled_count += (initial_len - len(tasks))
             _save_tasks_file(node_id, tasks)
 
@@ -854,19 +911,15 @@ async def admin_bulk_cancel_tasks(payload: BulkCancelTasks):
 @app.post("/api/v1/admin/bulk/schedule_task", dependencies=[Depends(require_role(["administrator", "operator"]))])
 @task_queue_transaction
 async def admin_bulk_schedule_task(task: BulkTaskCreate):
+    if task.reboot_on_success and task.action != "update":
+        raise HTTPException(status_code=400, detail="Conditional reboot requires an update")
     scheduled_str = task.scheduled_at.isoformat() if task.scheduled_at else None
     success_count = 0
 
     for node_id in task.node_ids:
         try:
             all_tasks = _load_tasks_file(node_id)
-            new_task = {
-                "task_id": str(uuid.uuid4()),
-                "action": task.action,
-                "packages": task.packages or [],
-                "scheduled_at": scheduled_str
-            }
-            all_tasks.append(new_task)
+            append_scheduled_task(all_tasks, task, scheduled_str)
             _save_tasks_file(node_id, all_tasks)
             success_count += 1
         except Exception:
