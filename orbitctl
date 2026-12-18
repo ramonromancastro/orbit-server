@@ -1,0 +1,1135 @@
+#!/usr/bin/env python3
+# Orbit Server lifecycle manager.
+import argparse
+import datetime
+import getpass
+import io
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+if os.name == "posix":
+    import grp
+    import pwd
+
+VERSION = "2.2.1"
+REPO = "ramonromancastro/orbit-server"
+STATE = Path("/etc/orbit-server/installation.json")
+UNIT = Path("/etc/systemd/system/orbit-server.service")
+ROTATE = Path("/etc/logrotate.d/orbit-server")
+DATA = Path("/var/lib/orbit-server")
+LOG = Path("/var/log/orbit")
+DEFAULTS = {
+    "path": "/opt/orbit-server", "download": "auto", "python_bin": "python3",
+    "ORBIT_HOST": "0.0.0.0", "ORBIT_PORT": "8000", "ORBIT_ROOT_PATH": "",
+    "ORBIT_WORKERS": "auto", "ORBIT_API_TOKEN": "auto", "ORBIT_JWT_SECRET": "auto",
+    "ORBIT_MAX_GLOBAL_RESULTS": "30", "ORBIT_MAX_SECURITY_EVENTS": "200",
+    "ORBIT_RESULTS_RETENTION_DAYS": "30", "ORBIT_OFFLINE_THRESHOLD_DAYS": "30",
+}
+FLAGS = {
+    "host": "ORBIT_HOST", "port": "ORBIT_PORT", "root-path": "ORBIT_ROOT_PATH",
+    "workers": "ORBIT_WORKERS", "api-token": "ORBIT_API_TOKEN", "jwt-secret": "ORBIT_JWT_SECRET",
+    "max-global-results": "ORBIT_MAX_GLOBAL_RESULTS", "max-security-events": "ORBIT_MAX_SECURITY_EVENTS",
+    "results-retention-days": "ORBIT_RESULTS_RETENTION_DAYS", "offline-threshold-days": "ORBIT_OFFLINE_THRESHOLD_DAYS",
+}
+USER_ROLES = ("administrator", "operator", "user")
+
+COLOR = False
+COLORS = {"Success": "32", "Error": "31", "Warning": "33", "Info": "36"}
+
+def paint(value, color):
+    return f"\033[{color}m{value}\033[0m" if COLOR else str(value)
+
+def message(level, text, file=None):
+    print(f"{paint(level, COLORS[level])}: {text}", file=file or sys.stdout)
+
+def table(headers, rows):
+    def clean(value):
+        return re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(value))
+    rows = [[clean(value) for value in row] for row in rows]
+    headers = [clean(value) for value in headers]
+    widths = [max([len(header)] + [len(row[i]) for row in rows]) for i, header in enumerate(headers)]
+    border = "+" + "+".join("-" * (width + 2) for width in widths) + "+"
+    def line(row):
+        return "| " + " | ".join(value.ljust(width) for value, width in zip(row, widths)) + " |"
+    print(border)
+    print(paint(line(headers), "1"))
+    print(border)
+    for row in rows:
+        print(line(row))
+    print(border)
+
+def fail(message):
+    raise RuntimeError(message)
+
+def run(*args, check=True, **kwargs):
+    return subprocess.run([str(a) for a in args], check=check, **kwargs)
+
+def active():
+    return run("systemctl", "is-active", "--quiet", "orbit-server", check=False).returncode == 0
+
+def wait_service(host, port, timeout=30):
+    # systemd's active state alone does not mean Gunicorn has bound its socket.
+    target = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if active():
+            try:
+                with socket.create_connection((target, port), timeout=1):
+                    return
+            except OSError:
+                pass
+        time.sleep(0.5)
+    details = []
+    try:
+        result = run("systemctl", "status", "--no-pager", "--full", "orbit-server",
+                     check=False, capture_output=True, text=True, timeout=5)
+        details.append(result.stdout or result.stderr or "")
+        journal = run("journalctl", "-u", "orbit-server", "-n", "30", "--no-pager",
+                      check=False, capture_output=True, text=True, timeout=5)
+        details.append(journal.stdout or journal.stderr or "")
+        error_log = LOG / "orbit-error.log"
+        if error_log.is_file():
+            with error_log.open(errors="replace") as stream:
+                from collections import deque
+                details.append("".join(deque(stream, maxlen=30)))
+    except (OSError, subprocess.SubprocessError) as exc:
+        details.append(str(exc))
+    fail(f"Orbit did not become ready on {target}:{port} within {timeout}s. "
+         "Diagnostics before rollback:\n" + "\n".join(details))
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+def api(url):
+    request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "orbitctl"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return response.read()
+
+def list_versions():
+    page = 1
+    versions = []
+    while True:
+        tags = json.loads(api(f"https://api.github.com/repos/{REPO}/tags?per_page=100&page={page}"))
+        for tag in tags:
+            versions.append([tag["name"]])
+        if len(tags) < 100:
+            break
+        page += 1
+    table(["version"], versions)
+
+def parse_semver(value):
+    match = re.fullmatch(
+        r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+        r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+        r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?", value)
+    if not match:
+        return None
+    prerelease = match[4]
+    parts = prerelease.split(".") if prerelease else []
+    if any(part.isdigit() and len(part) > 1 and part.startswith("0") for part in parts):
+        return None
+    identifiers = tuple((0, int(part)) if part.isdigit() else (1, part) for part in parts)
+    return (int(match[1]), int(match[2]), int(match[3]), not bool(prerelease), identifiers)
+
+def check_update(state, include_prerelease=False):
+    if not state or not state.get("installed"):
+        fail("No managed installation recorded. Use adopt for an existing Orbit installation.")
+    current = state.get("version", "")
+    parsed = parse_semver(current)
+    if parsed is None:
+        version_file = Path(state["install_path"]) / "VERSION"
+        if version_file.is_file():
+            current = version_file.read_text().strip()
+            parsed = parse_semver(current)
+    if parsed is None:
+        fail(f"Cannot determine the installed semantic version: {current}")
+    allow_pre = include_prerelease or not parsed[3]
+    candidates = []
+    page = 1
+    try:
+        while True:
+            tags = json.loads(api(f"https://api.github.com/repos/{REPO}/tags?per_page=100&page={page}"))
+            for tag in tags:
+                name = tag["name"]
+                version = parse_semver(name)
+                if version is not None and (allow_pre or version[3]):
+                    candidates.append((version, name))
+            if len(tags) < 100:
+                break
+            page += 1
+    except (OSError, ValueError, KeyError) as exc:
+        fail(f"Cannot check GitHub for updates: {exc}")
+    if not candidates:
+        fail("No compatible semantic version tags found on GitHub")
+    latest, tag = max(candidates)
+    table(["installed", "latest", "status"],
+          [[current, tag, "update available" if latest > parsed else
+            "up to date" if latest == parsed else "installed is newer"]])
+    if latest > parsed:
+        message("Info", f"Update available. Run: sudo ./orbitctl update --download {tag}")
+    else:
+        message("Success", "No newer version available.")
+
+def parser():
+    p = argparse.ArgumentParser(prog="orbitctl", description="Manage the Orbit Server lifecycle")
+    p.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
+    p.add_argument("--version", "-v", action="version", version=f"orbitctl {VERSION}")
+    sub = p.add_subparsers(dest="action")
+    sub.add_parser("versions", help="List available GitHub tags")
+    q = sub.add_parser("check-update", help="Check GitHub for a newer Orbit Server version")
+    q.add_argument("--include-prerelease", action="store_true",
+                   help="Include prereleases when checking a stable installation")
+    sub.add_parser("status", help="Show installation and service status")
+    for action in ("start", "stop", "restart"):
+        sub.add_parser(action, help=f"{action.capitalize()} the Orbit systemd service")
+    q = sub.add_parser("logs", help="Read Orbit server logs")
+    q.add_argument("--follow", "-f", action="store_true", help="Follow new log entries")
+    q.add_argument("--lines", "-n", type=int, default=100, help="Number of recent lines (default: 100)")
+    q.add_argument("--stream", choices=("all", "output", "error"), default="all")
+    q.add_argument("--journal", action="store_true", help="Read the systemd journal instead of log files")
+    q = sub.add_parser("config", help="Inspect or change Orbit configuration")
+    actions = q.add_subparsers(dest="config_action", required=True)
+    show = actions.add_parser("show", help="Show configuration")
+    show.add_argument("--reveal", action="store_true", help="Reveal secret values")
+    get = actions.add_parser("get", help="Read one setting")
+    get.add_argument("--reveal", action="store_true", help="Reveal secret values")
+    selection = get.add_mutually_exclusive_group(required=True)
+    change = actions.add_parser("set", help="Change selected settings")
+    change.add_argument("--dry-run", action="store_true")
+    change.add_argument("--no-restart", action="store_true")
+    for flag in FLAGS:
+        selection.add_argument("--" + flag, action="store_true")
+        change.add_argument("--" + flag, default=argparse.SUPPRESS)
+    q = sub.add_parser("users", aliases=["user"], help="Manage Orbit application accounts")
+    q.add_argument("--admin", default="admin", help="Administrator username (default: admin)")
+    users = q.add_subparsers(dest="user_action", required=True)
+    users.add_parser("list", help="List application users")
+    create = users.add_parser("create", help="Create an application user")
+    create.add_argument("username")
+    create.add_argument("--role", choices=USER_ROLES, default="user")
+    update = users.add_parser("update", help="Change a username or role")
+    update.add_argument("username")
+    update.add_argument("--rename")
+    update.add_argument("--role", choices=USER_ROLES)
+    password = users.add_parser("password", help="Reset a user's password")
+    password.add_argument("username")
+    delete = users.add_parser("delete", help="Delete an application user")
+    delete.add_argument("username")
+    delete.add_argument("--yes", action="store_true", help="Confirm deletion without a prompt")
+    q = sub.add_parser("adopt", help="Register an existing Orbit installation")
+    q.add_argument("--path", help="Verify the installation path (default: infer from systemd)")
+    q.add_argument("--config", help="Verify the environment file (default: infer from systemd)")
+    q.add_argument("--python-bin", default=DEFAULTS["python_bin"])
+    q.add_argument("--dry-run", action="store_true", help="Inspect without writing a record")
+    q.add_argument("--yes", action="store_true", help="Confirm registration without a prompt")
+    for action in ("install", "update"):
+        q = sub.add_parser(action, help=f"{action.capitalize()} Orbit Server")
+        q.add_argument("--dry-run", action="store_true", help="Show the plan without changing the system")
+        if action == "update":
+            backup = q.add_mutually_exclusive_group()
+            backup.add_argument("--backup", dest="backup", action="store_true",
+                                help="Retain the previous code and virtual environment (default)")
+            backup.add_argument("--no-backup", dest="backup", action="store_false",
+                                help="Remove the previous code after a successful update")
+            q.set_defaults(backup=True)
+        for key in ("path", "download", "python-bin", *FLAGS):
+            default = DEFAULTS.get(key.replace("-", "_"), DEFAULTS.get(FLAGS.get(key, ""), ""))
+            q.add_argument("--" + key, default=argparse.SUPPRESS,
+                           help=f"Override {key} (new install default: {default if default != '' else 'empty'})")
+    q = sub.add_parser("uninstall", help="Remove Orbit Server")
+    q.add_argument("--dry-run", action="store_true")
+    q.add_argument("--purge", action="store_true", help="Also remove managed configuration, data and logs")
+    q.add_argument("--yes", action="store_true", help="Confirm purge without an interactive prompt")
+    def add_color_option(parent):
+        for action in parent._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                for child in set(action.choices.values()):
+                    child.add_argument("--no-color", action="store_true", default=argparse.SUPPRESS,
+                                       help="Disable ANSI colors")
+                    add_color_option(child)
+    add_color_option(p)
+    return p
+
+def read_state():
+    if not STATE.exists():
+        return None
+    if STATE.is_symlink() or STATE.stat().st_uid != 0:
+        fail(f"Unsafe installation record: {STATE}")
+    state = json.loads(STATE.read_text())
+    if state.get("schema_version") != 1 or state.get("application") != "orbit-server":
+        fail("Unsupported installation record")
+    return state
+
+def write_file(path, content, mode):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp = tempfile.mkstemp(prefix=".orbit-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb" if isinstance(content, bytes) else "w") as f:
+            f.write(content)
+        os.chmod(temp, mode)
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+def save_state(state):
+    write_file(STATE, json.dumps(state, indent=2) + "\n", 0o644)
+
+def safe_path(value):
+    path = Path(value)
+    if not path.is_absolute() or ".." in path.parts or not re.fullmatch(r"/[a-zA-Z0-9_./-]+", str(path)):
+        fail("Installation path must be absolute, without spaces or ..")
+    protected = {"/", "/opt", "/srv", "/var", "/var/lib", "/var/log"}
+    forbidden = ("/etc", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys",
+                 "/root", "/run", "/usr", "/home", "/tmp")
+    if str(path) in protected or any(path == Path(p) or Path(p) in path.parents for p in forbidden):
+        fail(f"Protected installation path: {path}")
+    if path.resolve() != path or any(p.is_symlink() for p in (path, *path.parents)):
+        fail("Installation path cannot contain symlinks")
+    for parent in path.parents:
+        if parent.exists():
+            info = parent.stat()
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                fail(f"Installation parent must be owned by root and not writable by others: {parent}")
+    if path == DATA or path == LOG or DATA in path.parents or LOG in path.parents:
+        fail("Installation path overlaps managed data or logs")
+    return path
+
+def config_path():
+    return Path("/etc/sysconfig/orbit-server") if Path("/etc/sysconfig").is_dir() else Path("/etc/default/orbit-server")
+
+def read_config(path):
+    if not path.exists():
+        return {}
+    values = {}
+    for line in path.read_text().splitlines():
+        match = re.match(r"^\s*([A-Z_]+)\s*=\s*(.*?)\s*$", line)
+        if match:
+            value = match[2]
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            values[match[1]] = value
+    return values
+
+def update_config(path, changes, initial=False):
+    lines = path.read_text().splitlines(keepends=True) if path.exists() else []
+    for key, value in changes.items():
+        pattern = re.compile(r"^\s*" + re.escape(key) + r"\s*=")
+        indexes = [i for i, line in enumerate(lines) if pattern.match(line)]
+        if indexes:
+            lines[indexes[0]] = f"{key}={value}\n"
+            for i in reversed(indexes[1:]):
+                del lines[i]
+        else:
+            if lines and not lines[-1].endswith("\n"):
+                lines[-1] += "\n"
+            lines.append(f"{key}={value}\n")
+    if changes or initial:
+        write_file(path, "".join(lines), 0o600)
+
+def validate_config(changes):
+    for key, value in changes.items():
+        if key == "ORBIT_HOST":
+            if not re.fullmatch(r"[a-zA-Z0-9._:-]+", value):
+                fail("Invalid host")
+        elif key == "ORBIT_ROOT_PATH":
+            if not re.fullmatch(r"(?:/[a-zA-Z0-9_/-]*)?", value):
+                fail("Invalid root path")
+        elif key in ("ORBIT_API_TOKEN", "ORBIT_JWT_SECRET"):
+            if value != "auto" and not re.fullmatch(r"[a-zA-Z0-9_+/=.-]+", value):
+                fail(f"Invalid value for {key}")
+        elif key == "ORBIT_WORKERS" and value == "auto":
+            continue
+        else:
+            if not re.fullmatch(r"0|[1-9][0-9]{0,8}", value):
+                fail(f"Invalid number for {key}")
+            if key == "ORBIT_PORT" and not 1 <= int(value) <= 65535:
+                fail("Port must be between 1 and 65535")
+            if key == "ORBIT_WORKERS" and int(value) < 1:
+                fail("Workers must be positive")
+
+def resolve_auto(changes):
+    result = dict(changes)
+    if result.get("ORBIT_WORKERS") == "auto":
+        cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+        result["ORBIT_WORKERS"] = str(cpus + 1)
+    for key in ("ORBIT_API_TOKEN", "ORBIT_JWT_SECRET"):
+        if result.get(key) == "auto":
+            result[key] = secrets.token_urlsafe(32)
+    return result
+
+def check_port(host, port):
+    try:
+        addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
+        for family, kind, proto, _, address in addresses:
+            with socket.socket(family, kind, proto) as sock:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(address)
+    except OSError as exc:
+        fail(f"Cannot bind {host}:{port}: {exc}")
+
+def source_archive(version, directory, source_dir):
+    if version == "auto" and source_dir and (Path(source_dir) / "main.py").is_file():
+        source = Path(source_dir).resolve()
+        if directory == source or source in directory.parents:
+            fail("Use a separate installation path outside the source checkout")
+        shutil.copytree(source, directory, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns(".git", "venv", ".venv", "__pycache__", "tmp"))
+        return "local"
+    if version in ("auto", "latest"):
+        tags = json.loads(api(f"https://api.github.com/repos/{REPO}/tags?per_page=1"))
+        if not tags:
+            fail("No GitHub tags available")
+        version = tags[0]["name"]
+    if not re.fullmatch(r"[a-zA-Z0-9._+-]+", version):
+        fail("Invalid GitHub tag")
+    archive = api(f"https://api.github.com/repos/{REPO}/tarball/{version}")
+    directory.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
+        for member in tar:
+            parts = Path(member.name).parts
+            if len(parts) < 2:
+                continue
+            relative = Path(*parts[1:])
+            if relative.is_absolute() or ".." in relative.parts or not (member.isfile() or member.isdir()):
+                fail("Unsafe archive entry")
+            dest = directory / relative
+            if member.isdir():
+                dest.mkdir(parents=True, exist_ok=True)
+            else:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with tar.extractfile(member) as src, dest.open("wb") as out:
+                    shutil.copyfileobj(src, out)
+                dest.chmod(member.mode & 0o777)
+    return version
+
+def ensure_user():
+    created_group = created_user = False
+    try:
+        grp.getgrnam("orbit")
+    except KeyError:
+        run("groupadd", "--system", "orbit")
+        created_group = True
+    try:
+        user = pwd.getpwnam("orbit")
+        if user.pw_gid != grp.getgrnam("orbit").gr_gid or user.pw_uid == 0:
+            fail("Existing orbit user is incompatible")
+    except KeyError:
+        try:
+            run("useradd", "--system", "--gid", "orbit", "--shell", "/sbin/nologin",
+                "--home-dir", DATA, "--no-create-home", "orbit")
+        except BaseException:
+            if created_group:
+                run("groupdel", "orbit", check=False)
+            raise
+        created_user = True
+    return created_user, created_group
+
+def permissions(path):
+    uid, gid = pwd.getpwnam("orbit").pw_uid, grp.getgrnam("orbit").gr_gid
+    for root in (DATA, LOG):
+        root.mkdir(parents=True, exist_ok=True)
+        for base, dirs, files in os.walk(root, followlinks=False):
+            for name in [".", *dirs, *files]:
+                item = Path(base) / name
+                os.chown(item, uid, gid, follow_symlinks=False)
+        root.chmod(0o700 if root == DATA else 0o750)
+    # systemd opens StandardOutput/StandardError before executing Gunicorn.
+    for name in ("orbit-server.log", "orbit-error.log"):
+        log_file = LOG / name
+        if log_file.is_symlink() or (log_file.exists() and not log_file.is_file()):
+            fail(f"Invalid log file: {log_file}")
+        log_file.touch(exist_ok=True)
+        os.chown(log_file, uid, gid)
+        log_file.chmod(0o640)
+    if shutil.which("selinuxenabled") and run("selinuxenabled", check=False).returncode == 0:
+        if not shutil.which("restorecon"):
+            fail("SELinux is enabled but restorecon is unavailable; install policycoreutils")
+        run("restorecon", "-R", path, LOG, DATA)
+    for base, dirs, files in os.walk(path, followlinks=False):
+        for item in [Path(base), *(Path(base) / n for n in dirs + files)]:
+            os.chown(item, 0, gid, follow_symlinks=False)
+            if not item.is_symlink():
+                mode = item.stat().st_mode
+                item.chmod(0o750 if item.is_dir() else (0o750 if mode & 0o111 else 0o640))
+    manager = path / "orbitctl"
+    if manager.is_file() and not manager.is_symlink():
+        manager.chmod(0o750)
+
+def unit_text(path, config):
+    return f"""[Unit]
+Description=Orbit Enterprise Server (FastAPI)
+After=network.target
+
+[Service]
+User=orbit
+Group=orbit
+WorkingDirectory={path}
+EnvironmentFile={config}
+ExecStart={path}/venv/bin/python3 -m gunicorn main:app --workers ${{ORBIT_WORKERS}} --worker-class uvicorn.workers.UvicornWorker --bind ${{ORBIT_HOST}}:${{ORBIT_PORT}} --access-logfile - --error-logfile -
+StandardOutput=append:{LOG}/orbit-server.log
+StandardError=append:{LOG}/orbit-error.log
+Restart=always
+RestartSec=5
+ProtectSystem=full
+ProtectHome=true
+ReadOnlyPaths={path}
+ReadWritePaths={DATA} {LOG}
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+def firewall(port, owned, enabled=True):
+    if not shutil.which("firewall-cmd") or run("systemctl", "is-active", "--quiet", "firewalld", check=False).returncode:
+        return owned
+    if enabled and port not in owned:
+        exists = run("firewall-cmd", "--permanent", f"--query-port={port}/tcp", check=False,
+                     stdout=subprocess.DEVNULL).returncode == 0
+        if not exists:
+            run("firewall-cmd", "--permanent", f"--add-port={port}/tcp")
+            owned.append(port)
+            run("firewall-cmd", "--reload")
+    return owned
+
+def remove_firewall(owned, keep=None):
+    if not shutil.which("firewall-cmd"):
+        return owned
+    remaining = list(owned)
+    for port in owned:
+        if port != keep:
+            result = run("firewall-cmd", "--permanent", f"--remove-port={port}/tcp", check=False)
+            if result.returncode == 0:
+                remaining.remove(port)
+    if remaining != owned:
+        run("firewall-cmd", "--reload")
+    return remaining
+
+def require_firewall_cleanup(remaining, keep=None):
+    if any(port != keep for port in remaining):
+        fail(f"Could not remove managed firewall rules: {remaining}")
+
+def rollback_firewall(owned, previous):
+    try:
+        remove_firewall([port for port in owned if port not in previous])
+        for port in previous:
+            firewall(port, [])
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        message("Warning", f"Firewall rollback failed: {exc}", file=sys.stderr)
+
+def status(state):
+    if not state or not state.get("installed"):
+        fail("No managed installation recorded. Use adopt for an existing Orbit installation.")
+    print(f"Version: {state['version']}\nPath: {state['install_path']}\nConfiguration: {state['config_file']}")
+    result = run("systemctl", "show", state["service_name"], "--no-pager",
+                 "--property=LoadState,UnitFileState,ActiveState,SubState,MainPID",
+                 check=False, capture_output=True, text=True)
+    if result.returncode:
+        fail("Cannot query systemd service: " + result.stderr.strip())
+    properties = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    if properties.get("LoadState") == "not-found":
+        message("Warning", "Service not found.")
+        print("Enabled: unknown\nStarted: no\nPID: -")
+        fail("Orbit service not found")
+    unit_state = properties.get("UnitFileState", "unknown")
+    active_state = properties.get("ActiveState", "unknown")
+    sub_state = properties.get("SubState", "unknown")
+    enabled = "yes" if unit_state in ("enabled", "enabled-runtime") else "no" if unit_state != "unknown" else "unknown"
+    started = "yes" if active_state == "active" else "no" if active_state != "unknown" else "unknown"
+    pid = properties.get("MainPID", "0")
+    print(f"Enabled: {paint(enabled, '32' if enabled == 'yes' else '33')} ({unit_state})")
+    print(f"Started: {paint(started, '32' if started == 'yes' else '33')} ({active_state}/{sub_state})")
+    print(f"PID: {pid if pid.isdigit() and int(pid) > 0 else '-'}")
+    if active_state != "active":
+        fail(f"Orbit service is {active_state}/{sub_state}")
+
+def service_action(action, state):
+    if not state or not state.get("installed"):
+        fail("No managed installation recorded. Use adopt for an existing Orbit installation.")
+    run("systemctl", action, state["service_name"])
+    if action in ("start", "restart"):
+        config = read_config(Path(state["config_file"]))
+        wait_service(config.get("ORBIT_HOST", DEFAULTS["ORBIT_HOST"]),
+                     int(config.get("ORBIT_PORT", DEFAULTS["ORBIT_PORT"])))
+    elif action == "stop" and active():
+        fail("Orbit service is still active after stop")
+    if action in ("start", "restart") and state.get("pending_restart"):
+        config = read_config(Path(state["config_file"]))
+        port = int(config.get("ORBIT_PORT", DEFAULTS["ORBIT_PORT"]))
+        state["firewall_ports"] = remove_firewall(state.get("firewall_ports", []), keep=port)
+        require_firewall_cleanup(state["firewall_ports"], keep=port)
+        state["pending_restart"] = False
+        save_state(state)
+    message("Success", f"Orbit service: {action} completed.")
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+def local_api_url(state):
+    if not state or not state.get("installed"):
+        fail("No managed installation recorded. Use adopt for an existing Orbit installation.")
+    values = read_config(Path(state["config_file"]))
+    host = values.get("ORBIT_HOST", DEFAULTS["ORBIT_HOST"])
+    port = values.get("ORBIT_PORT", DEFAULTS["ORBIT_PORT"])
+    host = {"0.0.0.0": "127.0.0.1", "::": "::1", "[::]": "::1"}.get(host, host)
+    if not re.fullmatch(r"[a-zA-Z0-9._:-]+", host) or not str(port).isdigit() or not 1 <= int(port) <= 65535:
+        fail("Invalid Orbit host or port in configuration")
+    if ":" in host:
+        host = f"[{host}]"
+    return f"http://{host}:{port}"
+
+def api_request(base, method, path, payload=None, token=None):
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    data = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    try:
+        with opener.open(request, timeout=15) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as exc:
+        messages = {400: "Request rejected by Orbit", 401: "Invalid or expired administrator credentials",
+                    403: "Administrator privileges required", 404: "User or API endpoint not found",
+                    422: "Invalid user data"}
+        fail(f"Orbit API HTTP {exc.code}: {messages.get(exc.code, 'Request failed')}")
+    except urllib.error.URLError:
+        fail("Cannot reach the local Orbit API. Check the service and its configured host and port.")
+
+def prompt_password(label, confirm=False):
+    if not sys.stdin.isatty():
+        fail("Password entry requires an interactive terminal")
+    password = getpass.getpass(label + ": ")
+    if confirm:
+        if len(password) < 15 or password != password.strip():
+            fail("New passwords must have at least 15 characters and no surrounding whitespace")
+        if password != getpass.getpass("Confirm new password: "):
+            fail("Passwords do not match")
+    return password
+
+def manage_users(args, state):
+    base = local_api_url(state)
+    password = prompt_password(f"Password for administrator {args.admin}")
+    login = api_request(base, "POST", "/api/v1/auth/login", {"username": args.admin, "password": password})
+    token = login.get("token")
+    if not token or login.get("role") != "administrator":
+        fail("Administrator credentials required")
+    endpoint = "/api/v1/admin/users"
+    users = api_request(base, "GET", endpoint, token=token)["users"]
+    action = args.user_action
+    if action == "list":
+        table(["username", "role", "id"], [(u["username"], u["role"], u["id"]) for u in users])
+        return
+    if action == "create":
+        if len(args.username) < 5 or args.username != args.username.strip():
+            fail("Username must have at least 5 characters without surrounding whitespace")
+        if any(user["username"] == args.username for user in users):
+            fail("Username already exists")
+        new_password = prompt_password("New password", confirm=True)
+        api_request(base, "POST", endpoint, {"username": args.username, "role": args.role,
+                                             "password": new_password}, token)
+    else:
+        target = next((user for user in users if user["username"] == args.username), None)
+        if not target:
+            fail("User not found")
+        url = endpoint + "/" + urllib.parse.quote(str(target["id"]), safe="")
+        if action == "delete":
+            if target["username"] == args.admin:
+                fail("Cannot delete the authenticated administrator")
+            if not args.yes and (not sys.stdin.isatty() or input(f"Delete {args.username}? Type yes: ") != "yes"):
+                fail("Deletion cancelled")
+            api_request(base, "DELETE", url, token=token)
+        else:
+            username = args.rename if action == "update" and args.rename is not None else target["username"]
+            role = args.role if action == "update" and args.role else target["role"]
+            if len(username) < 5 or username != username.strip():
+                fail("Username must have at least 5 characters without surrounding whitespace")
+            if action == "update" and args.rename is None and args.role is None:
+                fail("Specify --rename or --role")
+            payload = {"username": username, "role": role}
+            if action == "password":
+                payload["password"] = prompt_password("New password", confirm=True)
+            api_request(base, "PUT", url, payload, token)
+    message("Success", f"User {action} completed.")
+
+def manage_config(args, state):
+    if not state or not state.get("installed"):
+        fail("No managed installation recorded. Use adopt for an existing Orbit installation.")
+    path = Path(state["config_file"])
+    values = read_config(path)
+    if not path.is_file():
+        fail(f"Configuration file not found: {path}")
+    secrets_keys = {"ORBIT_API_TOKEN", "ORBIT_JWT_SECRET"}
+
+    def display(key, reveal=False):
+        value = values.get(key)
+        if value is None:
+            return "(unset)"
+        return "********" if key in secrets_keys and not reveal else value
+
+    if args.config_action == "show":
+        table(["setting", "value"], [(flag, display(key, args.reveal)) for flag, key in FLAGS.items()])
+        return
+    if args.config_action == "get":
+        flag = next(flag for flag in FLAGS if getattr(args, flag.replace("-", "_"), False))
+        print(display(FLAGS[flag], args.reveal))
+        return
+    changes = {key: getattr(args, flag.replace("-", "_")) for flag, key in FLAGS.items()
+               if hasattr(args, flag.replace("-", "_"))}
+    if not changes:
+        fail("Specify at least one setting to change")
+    validate_config(changes)
+    changes = resolve_auto(changes)
+    old_port = int(values.get("ORBIT_PORT", DEFAULTS["ORBIT_PORT"]))
+    old_host = values.get("ORBIT_HOST", DEFAULTS["ORBIT_HOST"])
+    port = int(changes.get("ORBIT_PORT", old_port))
+    host = changes.get("ORBIT_HOST", old_host)
+    was_active = active()
+    if port != old_port or host != old_host:
+        check_port(host, port)
+    message("Info", "Settings to change: " + ", ".join(changes))
+    if args.dry_run:
+        message("Info", "Dry run: no changes made.")
+        return
+    old_config = path.read_bytes()
+    old_mode = path.stat().st_mode & 0o777
+    old_state = dict(state)
+    old_ports = list(state.get("firewall_ports", []))
+    owned = list(old_ports)
+    restarted = False
+    try:
+        update_config(path, changes)
+        if port != old_port:
+            owned = firewall(port, owned)
+        if was_active and not args.no_restart:
+            restarted = True
+            run("systemctl", "restart", state["service_name"])
+            time.sleep(2)
+            if not active():
+                fail("Orbit service failed to restart")
+        if not (was_active and args.no_restart):
+            owned = remove_firewall(owned, keep=port)
+            require_firewall_cleanup(owned, keep=port)
+        state["firewall_ports"] = owned
+        state["config_updated_at"] = now()
+        state["pending_restart"] = bool(was_active and args.no_restart)
+        save_state(state)
+    except BaseException:
+        write_file(path, old_config, old_mode)
+        rollback_firewall(owned, old_ports)
+        if restarted:
+            run("systemctl", "restart", state["service_name"], check=False)
+        state.clear()
+        state.update(old_state)
+        save_state(state)
+        raise
+    message("Success", "Configuration updated." + (" Restart required to apply changes." if was_active and args.no_restart else ""))
+
+def show_logs(args, state):
+    if not state or not state.get("installed"):
+        fail("No managed installation recorded. Use adopt for an existing Orbit installation.")
+    if args.lines < 1:
+        fail("--lines must be a positive number")
+    if args.journal:
+        if args.stream != "all":
+            fail("--stream applies only to log files")
+        command = ["journalctl", "--unit", state["service_name"], "--no-pager", "-n", str(args.lines)]
+        if args.follow:
+            command.append("--follow")
+    else:
+        directory = Path(state["log_path"])
+        names = {"output": ["orbit-server.log"], "error": ["orbit-error.log"],
+                 "all": ["orbit-server.log", "orbit-error.log"]}
+        files = [directory / name for name in names[args.stream] if (directory / name).is_file()]
+        if not files:
+            fail(f"No matching log files found in {directory}. Try logs --journal.")
+        command = ["tail", "-n", str(args.lines)]
+        if args.follow:
+            command.append("-F")
+        command.extend(str(file) for file in files)
+    run(*command)
+
+def trusted_file(path):
+    if path.is_symlink() or not path.is_file():
+        fail(f"Missing or unsafe file: {path}")
+    info = path.stat()
+    if info.st_uid != 0 or info.st_mode & 0o022:
+        fail(f"File must be owned by root and not writable by others: {path}")
+
+def adopt(args, state):
+    if state:
+        fail("An installation record already exists. Use status or update.")
+    trusted_file(UNIT)
+    unit = UNIT.read_text()
+    settings = {}
+    for line in unit.splitlines():
+        match = re.match(r"^\s*(WorkingDirectory|User|Group|EnvironmentFile|ExecStart)\s*=\s*(.*?)\s*$", line)
+        if match:
+            if match[1] in settings:
+                fail(f"Ambiguous systemd directive: {match[1]}")
+            settings[match[1]] = match[2]
+    if settings.get("User") != "orbit" or settings.get("Group") != "orbit":
+        fail("Expected the orbit service user and group")
+    if not settings.get("WorkingDirectory"):
+        fail("Cannot infer WorkingDirectory from the service")
+    path = safe_path(args.path or settings["WorkingDirectory"])
+    if str(path) != settings["WorkingDirectory"]:
+        fail("The requested path does not match the service WorkingDirectory")
+    if not (path / "main.py").is_file() or not (path / "requirements.txt").is_file():
+        fail(f"Orbit source files not found in {path}")
+    if not settings.get("ExecStart", "").startswith((str(path / "venv/bin/gunicorn") + " ",
+                                                     str(path / "venv/bin/python3") + " -m gunicorn ")):
+        fail("The service does not use the expected Orbit virtual environment")
+    if not (path / "venv/bin/gunicorn").is_file():
+        fail("The Orbit Gunicorn executable is missing")
+    trusted_file(path / "main.py")
+    config_value = settings.get("EnvironmentFile", "").lstrip("-")
+    config = Path(args.config or config_value)
+    if str(config) != config_value or config not in (
+            Path("/etc/default/orbit-server"), Path("/etc/sysconfig/orbit-server")):
+        fail("The configuration must match the service's Orbit EnvironmentFile")
+    trusted_file(config)
+    try:
+        user, group = pwd.getpwnam("orbit"), grp.getgrnam("orbit")
+    except KeyError:
+        fail("The orbit user or group is missing")
+    if user.pw_uid == 0 or user.pw_gid != group.gr_gid:
+        fail("Incompatible orbit service account")
+    for directory in (DATA, LOG):
+        if directory.is_symlink() or not directory.is_dir() or directory.stat().st_uid != user.pw_uid:
+            fail(f"Missing or unexpected Orbit directory ownership: {directory}")
+    if not shutil.which(args.python_bin):
+        fail(f"Python interpreter not found: {args.python_bin}")
+    version_file = path / "VERSION"
+    version = version_file.read_text().strip() if version_file.is_file() else "unknown"
+    message("Info", f"Existing Orbit {version}: {path}\nService: {UNIT}\nConfiguration: {config}\nData: {DATA}\nLogs: {LOG}")
+    if args.dry_run:
+        message("Info", "Dry run: no record written.")
+        return
+    if not args.yes:
+        if not sys.stdin.isatty() or input("Register this installation with orbitctl? Type yes: ") != "yes":
+            fail("Adoption cancelled; use --yes for noninteractive confirmation")
+    save_state({
+        "schema_version": 1, "application": "orbit-server", "installed": True,
+        "version": version, "install_path": str(path), "config_file": str(config),
+        "service_file": str(UNIT), "service_name": "orbit-server", "service_user": "orbit",
+        "data_path": str(DATA), "log_path": str(LOG), "python_bin": args.python_bin,
+        "firewall_ports": [], "created_user": False, "created_group": False,
+        "service_uid": user.pw_uid, "service_gid": group.gr_gid,
+        "managed_rotate": ROTATE.is_file() and str(LOG) in ROTATE.read_text(),
+        "installed_at": now(), "updated_at": None, "backup_paths": [],
+    })
+    message("Success", f"Installation registered in {STATE}.")
+
+def provision(args, state, source_dir):
+    installing = args.action == "install"
+    options = vars(args)
+    if installing and state and state.get("installed"):
+        fail("Orbit is already installed. Use update.")
+    if not installing and (not state or not state.get("installed")):
+        fail("No managed installation found. Use install.")
+    old_path = safe_path(state["install_path"]) if not installing else None
+    path = safe_path(options.get("path", str(old_path) if old_path else DEFAULTS["path"]))
+    config = Path(state["config_file"]) if state else config_path()
+    existing = read_config(config)
+    explicit = {env: str(options[flag.replace("-", "_")]) for flag, env in FLAGS.items()
+                if flag.replace("-", "_") in options}
+    validate_config(explicit)
+    missing = {k: DEFAULTS[k] for k in FLAGS.values() if k not in existing}
+    changes = resolve_auto({**missing, **explicit})
+    effective = {**{k: DEFAULTS[k] for k in FLAGS.values()}, **existing, **changes}
+    if effective["ORBIT_WORKERS"] == "auto":
+        effective["ORBIT_WORKERS"] = resolve_auto({"ORBIT_WORKERS": "auto"})["ORBIT_WORKERS"]
+    validate_config({k: effective[k] for k in FLAGS.values()})
+    if installing:
+        conflicts = []
+        for resource, label in ((path, "Installation path"), (UNIT, "Systemd service"),
+                                (ROTATE, "Logrotate configuration")):
+            if os.path.lexists(resource):
+                conflicts.append(f"{label}: {resource}")
+        if not state:
+            for resource in (Path("/etc/default/orbit-server"), Path("/etc/sysconfig/orbit-server")):
+                if os.path.lexists(resource):
+                    conflicts.append(f"Environment configuration: {resource}")
+        if conflicts:
+            fail("Installation conflicts detected:\n  " + "\n  ".join(conflicts)
+                 + "\nReview these resources before installing. Use update for a managed installation.")
+    if not installing and (not old_path.is_dir() or not config.is_file() or not UNIT.is_file()):
+        fail("Managed installation is incomplete")
+    if not installing and path != old_path and path.exists():
+        fail("New installation path already exists")
+    if old_path and (old_path in path.parents or path in old_path.parents):
+        fail("Installation paths cannot overlap")
+    if installing and not state:
+        existing_dirs = [str(p) for p in (DATA, LOG) if os.path.lexists(p)]
+        if existing_dirs:
+            fail("Data or log directories exist without an installation record:\n  "
+                 + "\n  ".join(existing_dirs)
+                 + "\nThese may belong to a previous installation. Review them before proceeding.")
+    if installing and not state:
+        accounts = []
+        for lookup, label in ((pwd.getpwnam, "System user"), (grp.getgrnam, "System group")):
+            try:
+                lookup("orbit")
+            except KeyError:
+                continue
+            accounts.append(f"{label}: orbit")
+        if accounts:
+            fail("Accounts exist without a management record:\n  " + "\n  ".join(accounts)
+                 + "\nThey may belong to a previous installation. Review before proceeding.")
+    for command in ("systemctl", "groupadd", "useradd"):
+        if not shutil.which(command):
+            fail(f"Required command not found: {command}")
+    was_active = active() if not installing else False
+    host, port = effective["ORBIT_HOST"], int(effective["ORBIT_PORT"])
+    old_values = read_config(config)
+    if installing or not was_active or str(port) != old_values.get("ORBIT_PORT") or host != old_values.get("ORBIT_HOST"):
+        check_port(host, port)
+    python = options.get("python_bin", state.get("python_bin", DEFAULTS["python_bin"]) if state else DEFAULTS["python_bin"])
+    if not shutil.which(python):
+        fail(f"Python interpreter not found: {python}")
+    version = options.get("download", DEFAULTS["download"] if installing else "latest")
+    if version != "auto" and version != "latest" and not re.fullmatch(r"[a-zA-Z0-9._+-]+", version):
+        fail("Invalid version")
+    retain_backup = not installing and getattr(args, "backup", True)
+    plan = f"{args.action}: {path}, source={version}, port={port}, configuration={config}"
+    if not installing:
+        plan += f", retain_backup={retain_backup}"
+    if args.dry_run:
+        message("Info", plan)
+        return
+    message("Info", plan)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix=".orbit-stage-", dir=path.parent))
+    stage = work / "source"
+    backup = None
+    previous_files = {p: (p.read_bytes(), p.stat().st_mode & 0o777) if p.exists() else None
+                      for p in (config, UNIT, ROTATE, STATE)}
+    stopped = False
+    deployed = False
+    touched = False
+    created_user = created_group = False
+    owned_ports = list(state.get("firewall_ports", [])) if state else []
+    previous_ports = list(owned_ports)
+    try:
+        tag = source_archive(version, stage, source_dir)
+        if not (stage / "main.py").is_file() or not (stage / "requirements.txt").is_file():
+            fail("Source is missing main.py or requirements.txt")
+        touched = True
+        if was_active:
+            run("systemctl", "stop", "orbit-server")
+            stopped = True
+        if old_path:
+            backup = old_path.parent / (".orbit-backup-" + secrets.token_hex(8))
+            old_path.rename(backup)
+        stage.rename(path)
+        deployed = True
+        run(python, "-m", "venv", path / "venv")
+        run(path / "venv/bin/pip", "install", "--no-cache-dir", "-r", path / "requirements.txt")
+        created_user, created_group = ensure_user()
+        update_config(config, changes, initial=installing)
+        if installing:
+            write_file(UNIT, unit_text(path, config), 0o644)
+            write_file(ROTATE, f"{LOG}/*.log {{\n    daily\n    rotate 14\n    missingok\n    nocompress\n    notifempty\n    copytruncate\n    create 0640 orbit orbit\n}}\n", 0o644)
+        elif path != old_path:
+            text = UNIT.read_text().replace(str(old_path) + "/", str(path) + "/")
+            text = re.sub(r"(?m)^(WorkingDirectory|ReadOnlyPaths)=" + re.escape(str(old_path)) + r"$",
+                          lambda m: m[1] + "=" + str(path), text)
+            write_file(UNIT, text, 0o644)
+        permissions(path)
+        run("systemctl", "daemon-reload")
+        if installing:
+            run("systemctl", "enable", "orbit-server")
+        if installing or was_active:
+            run("systemctl", "start", "orbit-server", check=False)
+            wait_service(host, port)
+        owned_ports = firewall(port, owned_ports)
+        owned_ports = remove_firewall(owned_ports, keep=port)
+        require_firewall_cleanup(owned_ports, keep=port)
+        record = {
+            "schema_version": 1, "application": "orbit-server", "installed": True,
+            "version": tag, "install_path": str(path), "config_file": str(config),
+            "service_file": str(UNIT), "service_name": "orbit-server", "service_user": "orbit",
+            "data_path": str(DATA), "log_path": str(LOG), "python_bin": python,
+            "firewall_ports": owned_ports, "created_user": created_user or bool(state and state.get("created_user")),
+            "created_group": created_group or bool(state and state.get("created_group")),
+            "service_uid": pwd.getpwnam("orbit").pw_uid, "service_gid": grp.getgrnam("orbit").gr_gid,
+            "installed_at": state.get("installed_at", now()) if state else now(),
+            "updated_at": now() if not installing else None,
+            "config_updated_at": state.get("config_updated_at") if state else None,
+            "backup_paths": [*state.get("backup_paths", [])] if state else [],
+            "managed_rotate": True if installing else state.get("managed_rotate", True),
+        }
+        if backup and retain_backup:
+            record["backup_paths"].append(str(backup))
+        save_state(record)
+    except BaseException:
+        if not touched:
+            raise
+        if deployed:
+            run("systemctl", "stop", "orbit-server", check=False)
+            shutil.rmtree(path)
+        if backup and backup.exists():
+            backup.rename(old_path)
+        for file, saved in previous_files.items():
+            if saved is None:
+                file.unlink(missing_ok=True)
+            else:
+                write_file(file, saved[0], saved[1])
+        rollback_firewall(owned_ports, previous_ports)
+        run("systemctl", "daemon-reload", check=False)
+        if installing:
+            run("systemctl", "disable", "orbit-server", check=False)
+        if stopped:
+            run("systemctl", "start", "orbit-server", check=False)
+        if installing and not state:
+            for directory in (DATA, LOG):
+                if directory.exists():
+                    shutil.rmtree(directory)
+            if created_user:
+                run("userdel", "orbit", check=False)
+            if created_group:
+                run("groupdel", "orbit", check=False)
+        raise
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    message("Success", f"Orbit {tag} deployed successfully.")
+    if backup and retain_backup:
+        message("Info", f"Previous code and virtual environment retained at {backup}")
+    elif backup:
+        try:
+            shutil.rmtree(backup)
+            message("Info", "Previous code and virtual environment removed.")
+        except OSError as exc:
+            record["backup_paths"].append(str(backup))
+            save_state(record)
+            fail(f"Deployment completed, but temporary backup could not be removed: {backup}: {exc}")
+
+def uninstall(args, state):
+    if not state or (not state.get("installed") and not args.purge):
+        fail("No managed installation found")
+    path = safe_path(state["install_path"])
+    if args.dry_run:
+        message("Info", f"Uninstall {path}; purge={args.purge}")
+        return
+    if args.purge and not args.yes:
+        if not sys.stdin.isatty() or input("Delete Orbit data, configuration and logs? Type yes: ") != "yes":
+            fail("Purge cancelled; use --yes for noninteractive confirmation")
+    if state.get("installed"):
+        run("systemctl", "stop", "orbit-server")
+        run("systemctl", "disable", "orbit-server")
+        UNIT.unlink(missing_ok=True)
+        if state.get("managed_rotate", True):
+            ROTATE.unlink(missing_ok=True)
+        run("systemctl", "daemon-reload")
+        if path.exists():
+            shutil.rmtree(path)
+    for name in state.get("backup_paths", []):
+        backup = Path(name)
+        if not re.fullmatch(r"\.orbit-backup-[0-9a-f]{16}", backup.name):
+            fail("Invalid backup path in installation record")
+        safe_path(str(backup))
+        if backup.is_dir() and not backup.is_symlink():
+            shutil.rmtree(backup)
+    state["backup_paths"] = []
+    remaining = remove_firewall(state.get("firewall_ports", []))
+    state["firewall_ports"] = remaining
+    state["installed"] = False
+    save_state(state)
+    if args.purge:
+        if remaining:
+            save_state(state)
+            fail("Some firewall rules could not be removed; record retained")
+        Path(state["config_file"]).unlink(missing_ok=True)
+        for directory in (DATA, LOG):
+            if directory.exists():
+                shutil.rmtree(directory)
+        if state.get("created_user"):
+            try:
+                user = pwd.getpwnam("orbit")
+                busy = run("pgrep", "-u", str(user.pw_uid), check=False,
+                           stdout=subprocess.DEVNULL).returncode if shutil.which("pgrep") else 0
+                if user.pw_uid == state.get("service_uid") and busy == 1:
+                    run("userdel", "orbit")
+                else:
+                    fail("Cannot purge orbit user: identity changed or processes may be running. Record retained.")
+            except KeyError:
+                pass
+        if state.get("created_group"):
+            try:
+                group = grp.getgrnam("orbit")
+                if (group.gr_gid == state.get("service_gid") and not group.gr_mem
+                        and not any(u.pw_gid == group.gr_gid for u in pwd.getpwall())):
+                    run("groupdel", "orbit")
+                else:
+                    fail("Cannot purge orbit group: identity changed or still in use. Record retained.")
+            except KeyError:
+                pass
+        STATE.unlink(missing_ok=True)
+    else:
+        save_state(state)
+    if remaining:
+        fail("Uninstall incomplete. Some firewall rules could not be removed; record retained")
+    message("Success", "Orbit uninstalled" + (" with purge." if args.purge else "; data and configuration retained."))
+
+def main():
+    global COLOR
+    source_dir = str(Path(__file__).resolve().parent) if sys.argv[0] != "-" and "__file__" in globals() and Path(__file__).is_file() else ""
+    p = parser()
+    args = p.parse_args()
+    COLOR = not args.no_color
+    if args.action == "versions":
+        list_versions()
+        return
+    if not args.action:
+        p.print_help()
+        return
+    if os.name != "posix":
+        fail("Orbit lifecycle management requires Linux")
+    if args.action not in ("status", "logs", "check-update") and os.geteuid() != 0:
+        fail("Run lifecycle operations as root")
+    state = read_state()
+    if args.action == "status":
+        status(state)
+    elif args.action == "check-update":
+        check_update(state, args.include_prerelease)
+    elif args.action in ("start", "stop", "restart"):
+        service_action(args.action, state)
+    elif args.action == "logs":
+        show_logs(args, state)
+    elif args.action == "config":
+        manage_config(args, state)
+    elif args.action in ("users", "user"):
+        manage_users(args, state)
+    elif args.action == "adopt":
+        adopt(args, state)
+    elif args.action == "uninstall":
+        uninstall(args, state)
+    else:
+        provision(args, state, source_dir)
+
+try:
+    main()
+except (RuntimeError, OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as exc:
+    message("Error", str(exc), file=sys.stderr)
+    sys.exit(1)
+except KeyboardInterrupt:
+    sys.exit(130)

@@ -34,7 +34,7 @@ SECURITY_LOG_FILE = DATA_DIR / "security_events.json"
 USERS_FILE = DATA_DIR / "users.json"
 
 VERSION_FILE = Path(__file__).resolve().parent / "VERSION"
-APP_VERSION = VERSION_FILE.read_text().strip() if VERSION_FILE.exists() else "1.0.0"
+APP_VERSION = VERSION_FILE.read_text().strip() if VERSION_FILE.exists() else "1.0.0-beta.8"
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 NODES_DIR.mkdir(parents=True, exist_ok=True)
@@ -80,7 +80,7 @@ CONFIG_METADATA = {
     }
 }
 
-app = FastAPI(title="Orbit Enterprise API", version=APP_VERSION, root_path=ROOT_PATH)
+app = FastAPI(title="Orbit Enterprise API", version=APP_VERSION, root_path=os.getenv("ORBIT_ROOT_PATH", ""))
 
 app.add_middleware(
     CORSMiddleware,
@@ -246,7 +246,12 @@ def get_current_user(
     try:
         # Desencriptar y validar el token
         payload = jwt.decode(credentials.credentials, JWT_SECRET, algorithms=[JWT_ALGORITHM])
-        return payload  # Devuelve el diccionario con username, role y exp
+        user = next((u for u in get_users_list() if u.get("username") == payload.get("username")), None)
+        if (not user or payload.get("user_id", user["id"]) != user["id"]
+                or payload.get("session_version", 0) != user.get("session_version", 0)):
+            raise HTTPException(status_code=401, detail="Session revoked")
+        payload["role"] = user["role"]
+        return payload
         
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=401, detail="Session expired")
@@ -347,6 +352,8 @@ async def web_login(payload: LoginRequest, request: Request):
     payload_data = {
         "username": user["username"],
         "role": user["role"],
+        "user_id": user["id"],
+        "session_version": user.get("session_version", 0),
         "exp": time.time() + (12 * 3600) # Caduca en 12 horas
     }
     
@@ -380,6 +387,7 @@ async def create_user(payload: UserCreate):
         "username": payload.username,
         "password": hash_password(payload.password),
         "role": payload.role,
+        "session_version": secrets.token_hex(16),
         "created_at": datetime.now(timezone.utc).isoformat()
     }
     users.append(new_user)
@@ -457,6 +465,7 @@ async def update_user(
             if len(pwd_clean) < 6:
                 raise HTTPException(status_code=400, detail="Password must be at least 6 characters long.")
             target["password"] = hash_password(pwd_clean)
+            target["session_version"] = secrets.token_hex(16)
 
         save_users_list(users)
         return {"status": "updated", "user_id": target["id"]}

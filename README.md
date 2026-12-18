@@ -1,131 +1,236 @@
 # Orbit Enterprise Server
 
 [![License](https://img.shields.io/badge/license-AGPLv3-blue.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.8+-brightgreen.svg)](https://www.python.org/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.100+-teal.svg)](https://fastapi.tiangolo.com/)
 
-**Orbit Enterprise Server** is a centralized, lightweight patch management and orchestration platform for Linux server fleets. Built with a decoupled REST architecture using FastAPI, it enables security patch auditing, inventory inspection, update scheduling, and unattended coordination of pending reboots safely and efficiently.
+Orbit Enterprise Server is a centralized Linux fleet patch management and orchestration platform. Its FastAPI backend and web dashboard support inventory inspection, security auditing, task scheduling and application user management.
 
-## 📋 Table of Contents
+## Versioning
 
-- [Key Features](#-key-features)
-- [System Requirements](#-system-requirements)
-- [Project Structure & FHS](#-project-structure--fhs)
-- [Installation Procedure](#-installation-procedure)
-  - [Option A: Quick Bootstrap Installer (Recommended)](#option-a-quick-bootstrap-installer-recommended)
-  - [Option B: Manual Git Clone](#option-b-manual-git-clone)
-- [System Configuration](#-system-configuration)
-  - [Environment Variables (`/etc/sysconfig/orbit-server`)](#environment-variables-etcsysconfigorbit-server)
-- [Initial Credentials](#-initial-credentials)
-- [Reverse Proxy (Nginx / Apache)](#-reverse-proxy-nginx--apache)
+The server version is stored in `VERSION` and the manager version in `orbitctl`.
+Each change updates the affected version following Semantic Versioning.
+Increment the major version for incompatible changes, minor for compatible
+features, and patch for compatible fixes. During a prerelease, increment the
+prerelease number for successive builds. The manager and server are versioned
+independently.
+
+## Contents
+
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Managing Orbit](#managing-orbit)
+- [Configuration](#configuration)
+- [Application users](#application-users)
+- [Files and directories](#files-and-directories)
+- [Initial credentials](#initial-credentials)
+- [Reverse proxy](#-reverse-proxy-nginx--apache)
 - [License](#-license)
-- [Acknowledgments & Development Note](#-acknowledgments--development-note)
 
-## ✨ Key Features
+## Requirements
 
-* **Real-Time Vulnerability Auditing:** Detection of security patches categorized by severity level (CRITICAL, IMPORTANT, MODERATE, LOW).
-* **Pending Reboot Tracking:** Active monitoring of kernels and libraries requiring service or system restart (`needs-restarting`, `/var/run/reboot-required`).
-* **Batch Operations:** Concurrent execution of upgrade jobs and bulk node decommissioning for decommissioned instances.
-* **Native Security Hardening:** Deep systemd sandboxing (`ProtectSystem=strict`, isolation profiles), token-based API authentication, and HMAC-SHA256 / JWT session management.
-* **Multi-Distribution Compatibility:** Unified operations across RPM-based (`dnf`, `yum`) and DEB-based (`apt`) Linux distributions.
+- Linux with systemd, Python 3 and the Python venv module.
+- Network access to GitHub and Python package indexes for downloads and dependency installation.
+- Root privileges for installation, updates and system administration.
+- System tools including `systemctl`, `useradd` and `groupadd`. Firewalld is optional.
+- A TLS-terminating reverse proxy is recommended for public access.
 
-## 💻 System Requirements
+## Installation
 
-### Recommended Hardware
-| Component | Managed Nodes (< 100) | Managed Nodes (100 - 1000+) |
-| :--- | :--- | :--- |
-| **CPU** | 1 vCPU / Core | 2 - 4 vCPUs |
-| **RAM** | 1 GB RAM | 2 - 4 GB RAM |
-| **Storage** | 10 GB SSD (`/var/lib` space) | 20+ GB SSD |
-
-### Base Software
-* **Operating System:** RHEL 8/9, Rocky Linux, AlmaLinux, CentOS Stream, Debian 11/12, or Ubuntu 20.04/22.04 LTS.
-* **Python:** Python 3.8 or higher including `python3-pip` and `python3-venv`.
-* **System Utilities:** `curl`, `tar`, `openssl`, `systemd`.
-* **Optional (Recommended):** Reverse proxy for TLS termination (`nginx`, `httpd`, or `caddy`).
-
-## 📁 Project Structure & FHS
-
-The server strictly follows the Linux **Filesystem Hierarchy Standard (FHS)**:
-
-* `/opt/orbit-server`: Source tree, helper scripts, and virtual environment (`venv`). Owned by `root:orbit` (least-privilege read/execute).
-* `/var/lib/orbit-server`: Persistent operational data and node telemetry (`nodes/`, `tasks/`, `users.json`).
-* `/var/log/orbit`: Service activity and error logs (`orbit-server.log`).
-* `/etc/sysconfig/orbit-server`: Environment parameters and runtime systemd secrets.
-
-## 🚀 Installation Procedure
-
-### Option A: Quick Bootstrap Installer (Recommended)
-
-The official bootstrap script downloads the latest release (or an explicit tag), prepares system prerequisites, and registers the service unit automatically:
+The extensionless `orbitctl` executable is a Python 3 program. From a checkout:
 
 ```bash
-# Install the latest stable release:
-curl -sSL https://raw.githubusercontent.com/ramonromancastro/orbit-server/main/get_orbit.sh | sudo bash
-
-# Or install a specific tagged version with nominal arguments:
-curl -sSL https://raw.githubusercontent.com/ramonromancastro/orbit-server/main/get_orbit.sh | sudo bash -s -- --version v1.2.3
+chmod +x orbitctl
+./orbitctl versions
+sudo ./orbitctl install --download latest --path /opt/orbit-server --port 8000
+./orbitctl status
 ```
 
-### Option B: Manual Git Clone
-
-To audit the source and provision the system manually:
+To install directly from GitHub after publication:
 
 ```bash
-# 1. Clone repository to the FHS deployment directory
-sudo git clone https://github.com/ramonromancastro/orbit-server.git /opt/orbit-server
-
-# 2. Enter project path
-cd /opt/orbit-server
-
-# 3. Grant execution permissions and run production provisioner
-sudo chmod 0770 install.sh
-sudo ./install.sh
+curl -fsSL https://raw.githubusercontent.com/ramonromancastro/orbit-server/main/orbitctl | sudo python3 - install --download latest
 ```
 
-The `install.sh` script automates:
-
-1. Creation of the dedicated `orbit` system group and service user.
-2. Creation of required paths under `/opt`, `/var/lib`, and `/var/log`.
-3. Initialization of the Python virtual environment and `requirements.txt` resolution.
-4. Application of hardened file system permissions based on least privilege.
-5. Ingestion of firewall rules via `firewalld` opening the target port if active.
-6. Deployment and activation of the `orbit-server.service` systemd unit.
-
-To start the service daemon:
+Preview an installation before making changes:
 
 ```bash
-sudo systemctl start orbit-server
-sudo systemctl status orbit-server
+sudo ./orbitctl install --dry-run --download v1.2.3
 ```
 
-## ⚙️ System Configuration
+The installer checks for conflicting paths, service files, configuration, accounts, data directories and ports. It creates a dedicated `orbit` system account, a virtual environment, a systemd unit and log rotation configuration. If firewalld is active, it opens the configured TCP port when needed and records rules it creates.
 
-### Environment Variables (`/etc/sysconfig/orbit-server`)
+`--download auto` uses the local checkout when available and otherwise downloads the latest GitHub tag. `latest` selects the first tag returned by GitHub. Specify a tag to pin a version. The installation path must be absolute, outside protected directories and under root-controlled parent directories.
 
-This file contains runtime secrets and low-level parameters loaded by systemd. Recommended file permissions: `0600`.
+Use `./orbitctl --help` or `./orbitctl install --help` for available options. `--version` and `-v` show the manager version.
 
-| Variable | Default | Description |
+Installation and update options include `--path` for the application directory,
+`--download` for the source tag, and `--python-bin` for the interpreter used
+to create the virtual environment. Updates default to the latest tag and the
+recorded path and interpreter. Changing `--path` during an update moves the
+deployment to the new path and updates the service paths.
+
+## Managing Orbit
+
+The manager uses colored status messages by default. Green indicates success,
+yellow warnings, red errors and cyan information. Use `--no-color` to disable
+ANSI colors, including in redirected output. The option can appear before or
+after the command.
+
+```bash
+./orbitctl --no-color status
+./orbitctl users list --no-color
+```
+
+Version and user listings are displayed as tables. Log output is passed through
+unchanged.
+
+Commands return exit code `0` on success and a nonzero code on failure.
+An inactive or missing service makes `status` fail. Invalid command-line
+arguments return `2`, and an interrupted command returns `130`.
+`check-update` returns `0` when the check succeeds, including when an
+update is available.
+
+### Service and logs
+
+```bash
+./orbitctl status
+sudo ./orbitctl start
+sudo ./orbitctl stop
+sudo ./orbitctl restart
+sudo ./orbitctl logs --lines 50
+sudo ./orbitctl logs --stream error --follow
+sudo ./orbitctl logs --journal --follow
+```
+
+`status` reports the installed version and paths, systemd enablement, current
+activity and the main PID. A dash indicates that systemd has no main PID.
+
+`logs` reads the service output and error files by default. Choose `--stream all`, `output` or `error` for file logs. `--journal` reads systemd journal entries instead. Log access depends on filesystem and journal permissions.
+
+### Existing installations
+
+An installation created by the old installer can be registered with `adopt`:
+
+```bash
+sudo ./orbitctl adopt --dry-run
+sudo ./orbitctl adopt
+```
+
+Adoption checks the systemd unit, source path, virtual environment, environment file and ownership of data and log directories. It records the installation without changing its configuration, data, accounts or firewall rules. Use `--path` and `--config` to verify inferred values, and `--yes` for noninteractive confirmation. Custom service layouts may require manual review.
+
+### Updates
+
+```bash
+./orbitctl check-update
+./orbitctl check-update --include-prerelease
+sudo ./orbitctl update --dry-run --download latest
+sudo ./orbitctl update --download v1.2.3
+sudo ./orbitctl update --download latest --port 8081
+sudo ./orbitctl update --download latest --no-backup
+```
+
+`check-update` compares the installed server version with semantic version tags
+on GitHub. Stable installations exclude prereleases unless
+`--include-prerelease` is supplied. Prerelease installations include them by
+default. The command displays the newest matching tag and an update command
+when available. It makes no system changes and requires network access.
+
+Updates use the recorded installation path and configuration. Omitted settings are preserved. The manager backs up the previous code and virtual environment and attempts to restore them if deployment fails. Successful updates retain the backup directory until uninstall. The service is restarted if it was running.
+
+`--backup` retains the previous code and virtual environment and is the default.
+`--no-backup` removes the temporary previous deployment after a successful
+update. Rollback remains available during the update. Earlier retained backups
+are left untouched. Neither option backs up persistent data.
+
+### Uninstall
+
+```bash
+sudo ./orbitctl uninstall --dry-run
+sudo ./orbitctl uninstall
+# Remove retained configuration, data and logs as well
+sudo ./orbitctl uninstall --purge
+```
+
+Normal uninstall removes managed code, backups and service resources while retaining data and configuration. Purge requires confirmation and can be run after normal uninstall. Use `--yes` for noninteractive purge. Only firewall rules recorded as created by the manager are removed.
+
+Update backups contain code and the virtual environment. Back up
+`/var/lib/orbit-server` and the environment file separately before maintenance
+if you need a recoverable copy of application data and secrets.
+
+## Configuration
+
+Inspect or change settings through `config`:
+
+```bash
+sudo ./orbitctl config show
+sudo ./orbitctl config get --port
+sudo ./orbitctl config set --port 8081 --workers 4 --dry-run
+sudo ./orbitctl config set --port 8081 --workers 4
+sudo ./orbitctl config set --root-path /orbit
+sudo ./orbitctl config set --workers auto --no-restart
+```
+
+Changes preserve settings that were not supplied. The manager checks port conflicts, adjusts its managed firewall rules and updates installation metadata. When the service is running, it restarts it and attempts to restore the previous configuration if restart fails. With `--no-restart`, changes take effect at the next start or restart.
+
+API tokens and JWT secrets are masked in output. Use `config get --api-token --reveal` or `config show --reveal` only when needed. Passing secrets as command arguments can expose them in shell history and process listings. Setting `--api-token auto` or `--jwt-secret auto` generates a new secret. Rotating the JWT secret invalidates existing sessions.
+
+### Settings
+
+These options are accepted by `install`, `update` and `config set`. The table shows fresh-install defaults.
+
+| CLI option | Environment variable | Default |
 | --- | --- | --- |
-| `ORBIT_HOST` | `127.0.0.1` | Network interface address for ASGI listener. Use `0.0.0.0` to listen on all interfaces. |
-| `ORBIT_PORT` | `8000` | Inbound TCP listener port. |
-| `ORBIT_ROOT_PATH` | *(empty)* | Subdirectory or context prefix when proxied under a path (e.g., `/orbit`). |
-| `ORBIT_WORKERS` | `CPUs + 1` | Count of concurrent Uvicorn worker processes handled by Gunicorn. |
-| `ORBIT_API_TOKEN` | *Autogenerated* | Master Bearer authentication token required by fleet agents for REST communications. |
-| `ORBIT_JWT_SECRET` | *Autogenerated* | Cryptographic signing secret used for dashboard user sessions. |
-| `ORBIT_MAX_GLOBAL_RESULTS` | `30` | Maximum historical executions returned in the global audit dashboard view. |
-| `ORBIT_MAX_SECURITY_EVENTS` | `200` | Maximum entry count persisted in the security audit log. |
-| `ORBIT_RESULTS_RETENTION_DAYS` | `30` | Maximum age in days for agent execution outputs before automatic pruning (`0` to disable). |
-| `ORBIT_OFFLINE_THRESHOLD_DAYS` | `30` | Inactivity window in days after which an uncontacted node is marked as *Offline*. |
+| `--host` | `ORBIT_HOST` | `0.0.0.0` |
+| `--port` | `ORBIT_PORT` | `8000` |
+| `--root-path` | `ORBIT_ROOT_PATH` | Empty |
+| `--workers` | `ORBIT_WORKERS` | `auto` (available CPUs + 1) |
+| `--api-token` | `ORBIT_API_TOKEN` | `auto` (random) |
+| `--jwt-secret` | `ORBIT_JWT_SECRET` | `auto` (random) |
+| `--max-global-results` | `ORBIT_MAX_GLOBAL_RESULTS` | `30` |
+| `--max-security-events` | `ORBIT_MAX_SECURITY_EVENTS` | `200` |
+| `--results-retention-days` | `ORBIT_RESULTS_RETENTION_DAYS` | `30` |
+| `--offline-threshold-days` | `ORBIT_OFFLINE_THRESHOLD_DAYS` | `30` |
 
-## 🔑 Initial Credentials
+A retention value of `0` disables result pruning. The root path is a public URL prefix for a reverse proxy. The backend still accepts requests without the prefix.
 
-The automated installer seeds a default administrative account:
+## Application users
 
-* **Username:** `admin`
-* **Password:** `orbitadmin`
+The `users` commands manage Orbit web accounts through the local administration API. The service must be running. An administrator password is requested interactively, and new passwords are entered without echo.
 
-> ⚠️ **Important:** After first sign-in at `http://<SERVER_IP>:8000`, immediately navigate to the **Users Management** panel to rotate the initial administrative password.
+```bash
+sudo ./orbitctl users list
+sudo ./orbitctl users create alice --role operator
+sudo ./orbitctl users update alice --role user
+sudo ./orbitctl users update alice --rename alice2
+sudo ./orbitctl users password alice2
+sudo ./orbitctl users delete alice2
+sudo ./orbitctl users --admin anotheradmin list
+```
+
+Roles are `administrator`, `operator` and `user`. New usernames must have at least 5 characters and new passwords at least 15 characters. Deletion prompts for confirmation unless `--yes` is supplied. The authenticated administrator cannot delete their own account, and the server protects the last administrator. Password changes revoke existing sessions for that account. Role changes take effect on subsequent requests.
+
+## Files and directories
+
+| Path | Purpose |
+| --- | --- |
+| `/opt/orbit-server` | Default application and virtual environment |
+| `/var/lib/orbit-server` | Persistent data, including application users |
+| `/var/log/orbit` | Service output and error logs |
+| `/etc/default/orbit-server` or `/etc/sysconfig/orbit-server` | Runtime environment and secrets |
+| `/etc/systemd/system/orbit-server.service` | systemd service |
+| `/etc/logrotate.d/orbit-server` | Log rotation policy |
+| `/etc/orbit-server/installation.json` | Root-managed installation record |
+
+The environment file is written with mode `0600`. Keep it and backups containing secrets protected.
+
+## Initial credentials
+
+A new server seeds the `admin` account with password `orbitadmin`. Change it immediately after installation:
+
+```bash
+sudo ./orbitctl users password admin
+```
+
+The command first authenticates with an administrator, then prompts for the new password.
 
 ## 🛡️ Reverse Proxy (Nginx / Apache)
 
@@ -179,24 +284,23 @@ If Orbit Server must share an existing domain under a dedicated path prefix (e.g
 
 #### 1. Set the `ORBIT_ROOT_PATH` Variable
 
-Modify `/etc/sysconfig/orbit-server` to declare the application context prefix:
+Set the public prefix through the manager:
 
 ```bash
-# Define target subpath context (do not include trailing slash)
-ORBIT_ROOT_PATH=/orbit-server
+sudo ./orbitctl config set --root-path /orbit-server
 ```
 
-Restart the service unit:
-
-```bash
-sudo systemctl restart orbit-server
-```
+This updates the environment file and restarts the service if it is running.
+The backend continues to accept requests at `/` as well as through the proxy.
 
 #### 2. Configure Reverse Proxy Upstream Rules
 
 ##### Nginx
 
-Include the `X-Forwarded-Prefix` header and omit the trailing slash in `proxy_pass` to allow FastAPI internal path resolution to handle static assets and endpoints transparently:
+Forward requests to the backend with the prefix removed. The trailing slash in
+`proxy_pass` below performs this rewrite. Set `ORBIT_ROOT_PATH` to the public
+prefix and use the trailing-slash URL in the browser. The backend still listens
+on its configured host and port.
 
 ```nginx
 server {
@@ -246,8 +350,8 @@ Ensure `mod_proxy`, `mod_proxy_http`, and `mod_headers` are enabled. Define the 
 
 ## 📄 License
 
-This software is released under the terms of the **GNU Affero General Public License v3 (AGPLv3)**. Refer to the [LICENSE](https://www.google.com/search?q=LICENSE) file for full legal terms.
+This software is released under the **GNU Affero General Public License v3 (AGPLv3)**. See [LICENSE](LICENSE).
 
 ## 🤖 Acknowledgments & Development Note
 
-This project was developed with the assistance of Artificial Intelligence (AI) tools, which provided support in code scaffolding, architectural design, documentation, and operational hardening. All source code, security configurations, and deployment logic have been reviewed, tested, and validated for production environments.
+This project was developed with the assistance of AI tools.
