@@ -274,11 +274,12 @@ class ManagerTests(unittest.TestCase):
 
             simulated_shutil = Mock(wraps=shutil)
             simulated_shutil.which.return_value = "present"
+            run_command = Mock(return_value=Mock(returncode=0))
             overrides = {
                 "UNIT": unit, "ROTATE": rotate, "STATE": state_file,
                 "safe_path": Path, "active": lambda: True, "check_port": lambda *a: None,
                 "wait_service": lambda *a: None,
-                "source_archive": source, "run": lambda *a, **k: Mock(returncode=0),
+                "source_archive": source, "run": run_command,
                 "remove_firewall": lambda *a, **k: [], "firewall": lambda *a, **k: [],
                 "ensure_user": lambda: (False, False), "permissions": lambda *a: None,
                 "pwd": SimpleNamespace(getpwnam=lambda *a: SimpleNamespace(pw_uid=123)),
@@ -288,6 +289,10 @@ class ManagerTests(unittest.TestCase):
             args = argparse.Namespace(action="update", port="8080", dry_run=False)
             with patch.dict(self.manager, overrides):
                 self.manager["provision"](args, state, "")
+            commands = [call.args for call in run_command.call_args_list]
+            bootstrap = next(i for i, command in enumerate(commands) if "pip>=26.2" in command)
+            install = next(i for i, command in enumerate(commands) if "-r" in command)
+            self.assertLess(bootstrap, install)
             self.assertEqual((path / "main.py").read_text(), "new")
             self.assertIn("ORBIT_PORT=8080", config.read_text())
             self.assertIn("ORBIT_WORKERS=4", config.read_text())

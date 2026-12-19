@@ -19,6 +19,7 @@ independently.
 - [Installation](#installation)
 - [Managing Orbit](#managing-orbit)
 - [Configuration](#configuration)
+- [Fleet dashboard and task execution](#fleet-dashboard-and-task-execution)
 - [Application users](#application-users)
 - [Files and directories](#files-and-directories)
 - [Initial credentials](#initial-credentials)
@@ -27,11 +28,22 @@ independently.
 
 ## Requirements
 
-- Linux with systemd, Python 3 and the Python venv module.
+- Linux with systemd, Python 3.11 or newer and the Python venv module for Orbit Server. The installed virtual environment must use this interpreter.
+- `orbitctl` itself requires Python 3.8 or newer. Use `--python-bin /usr/bin/python3.11` (or another suitable interpreter) during installation or update when the system default is older. The manager checks the selected interpreter before deployment.
 - Network access to GitHub and Python package indexes for downloads and dependency installation.
 - Root privileges for installation, updates and system administration.
 - System tools including `systemctl`, `useradd` and `groupadd`. Firewalld is optional.
 - A TLS-terminating reverse proxy is recommended for public access.
+
+## Fleet dashboard and task execution
+
+The dashboard summarizes managed hosts, available updates, queued jobs, failed executions, compliance and pending reboots. Charts show the top hosts by pending package count and severity, unique security packages, operating systems, agent versions, tags and global execution statuses. Empty charts display a status message while data is unavailable or there is nothing to show. Open **Execution Audit Log** from the sidebar to inspect individual results and their terminal output.
+
+Tasks are retained until their results are acknowledged. The agent records execution locally and retries delivery after communication failures. Inspect the audit log and the host before rescheduling a task whose outcome is unknown.
+
+When scheduling an update, enable the optional reboot after success to create a dependent reboot task. The server releases it only after receiving a verified update result. With Orbit Agent 1.0.1 or later, the agent checks for the dependent reboot after finishing the current batch in the same run. It rechecks package consistency and target versions, then schedules the OS reboot for one minute later. A failed or unverified update does not authorize a reboot. If communication fails, the agent stops and the queued task can be checked on a later run. Canceling the update in the queue also cancels its dependent reboot.
+
+Update both server and agents to compatible versions before relying on conditional reboots. Supervision alerts do not terminate package updates. An agent may block further tasks when update recovery requires manual review. See the agent README for recovery procedures and timer settings.
 
 ## Installation
 
@@ -59,6 +71,8 @@ sudo ./orbitctl install --dry-run --download v1.2.3
 The installer checks for conflicting paths, service files, configuration, accounts, data directories and ports. It creates a dedicated `orbit` system account, a virtual environment, a systemd unit and log rotation configuration. If firewalld is active, it opens the configured TCP port when needed and records rules it creates.
 
 `--download auto` uses the local checkout when available and otherwise downloads the latest GitHub tag. `latest` selects the first tag returned by GitHub. Specify a tag to pin a version. The installation path must be absolute, outside protected directories and under root-controlled parent directories.
+
+The manager upgrades pip in the new virtual environment before installing `requirements.txt`. The requirements include minimum versions for pip and setuptools so installation tools are covered by dependency audits. To audit the installed environment without changing it, install `pip-audit` in a separate virtual environment and use `pip-audit --path` with the server environment's `site-packages` directory.
 
 Use `./orbitctl --help` or `./orbitctl install --help` for available options. `--version` and `-v` show the manager version.
 
