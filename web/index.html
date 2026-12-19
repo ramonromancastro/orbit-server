@@ -401,7 +401,7 @@
                             </div>
                         </div>
                         <div class="bg-white rounded-xl shadow-sm border border-slate-200/80 p-6">
-                            <h3 class="text-sm font-semibold uppercase tracking-wider text-slate-700 mb-4"><button @click="currentView = 'audit'" class="hover:text-indigo-600" title="Open execution audit log">Global Executions</button></h3>
+                            <h3 class="text-sm font-semibold uppercase tracking-wider text-slate-700 mb-4">Global Executions</h3>
                             <div class="relative h-64 flex justify-center">
                                 <canvas id="executionsChart" :style="{ visibility: chartEmptyMessages.executionsChart ? 'hidden' : 'visible' }"></canvas>
                                 <div v-if="chartEmptyMessages.executionsChart" class="absolute inset-0 flex items-center justify-center px-4 text-center text-sm text-slate-400" role="status">{{ chartEmptyMessages.executionsChart }}</div>
@@ -2388,6 +2388,13 @@
                 if (!updates || !Array.isArray(updates)) return false;
                 return updates.some(u => u.is_security === true || u.is_security === 'true' || u.is_security === 1);
             },
+            updateSecurityLevel(update) {
+                const level = String(update.security_level || 'NONE').trim().toUpperCase();
+                if (level === 'NONE' && (update.is_security === true || update.is_security === 'true' || update.is_security === 1)) {
+                    return 'MODERATE';
+                }
+                return ['NONE', 'LOW', 'MODERATE', 'IMPORTANT', 'CRITICAL'].includes(level) ? level : 'NONE';
+            },
             formatTime(iso) { return iso ? new Date(iso).toLocaleString() : 'N/A'; },
             formatUptime(sec) {
                 if (!sec) return 'N/A';
@@ -2486,8 +2493,7 @@
                         let totalSec = 0;
 
                         n.available_updates.forEach(u => {
-                            // Retrocompatibilidad: si no tiene security_level (agente viejo), asumimos NONE
-                            let lvl = (u.security_level || 'NONE').toUpperCase();
+                            const lvl = this.updateSecurityLevel(u);
                             if (counts[lvl] !== undefined) {
                                 counts[lvl]++;
                                 totalSec++;
@@ -2559,6 +2565,8 @@
                         options: {
                             responsive: true,
                             maintainAspectRatio: false,
+                            animation: false,
+                            datasets: { bar: { barThickness: 36, maxBarThickness: 36, stack: 'updates' } },
                             scales: {
                                 x: {
                                     stacked: true,
@@ -2673,13 +2681,7 @@
                                 const pkgKey = `${u.name}-${u.version}-${u.release}.${u.arch}`;
 
                                 if (!uniquePackages.has(pkgKey)) {
-                                    // Extraer el nivel, forzando mayúsculas. Por defecto NONE.
-                                    let lvl = (u.security_level || 'NONE').toUpperCase();
-
-                                    // Retrocompatibilidad: Si el agente es viejo y solo mandó is_security: true
-                                    if (lvl === 'NONE' && (u.is_security === true || u.is_security === 'true')) {
-                                        lvl = 'MODERATE';
-                                    }
+                                    const lvl = this.updateSecurityLevel(u);
 
                                     uniquePackages.set(pkgKey, lvl);
                                 }
