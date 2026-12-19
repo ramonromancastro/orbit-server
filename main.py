@@ -37,7 +37,7 @@ SECURITY_LOG_FILE = DATA_DIR / "security_events.json"
 USERS_FILE = DATA_DIR / "users.json"
 
 VERSION_FILE = Path(__file__).resolve().parent / "VERSION"
-APP_VERSION = VERSION_FILE.read_text().strip() if VERSION_FILE.exists() else "1.0.0-beta.10"
+APP_VERSION = VERSION_FILE.read_text().strip() if VERSION_FILE.exists() else "1.0.0-beta.11"
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 NODES_DIR.mkdir(parents=True, exist_ok=True)
@@ -669,6 +669,18 @@ async def agent_task_progress(node_id: str, progress: TaskProgress):
     return {"status": "ok"}
 
 # --- ENDPOINTS ADMIN / WEB (LECTURA: ADMINISTRATOR, OPERATOR, USER) ---
+
+@app.get("/api/v1/admin/results/summary", dependencies=[Depends(require_role(["administrator", "operator", "user"]))])
+async def admin_execution_summary():
+    counts = {"success": 0, "failed": 0, "unknown": 0}
+    for path in TASKS_DIR.glob("*_*_result.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            status = data.get("status")
+            counts[status if status in ("success", "failed") else "unknown"] += 1
+        except (OSError, ValueError, AttributeError):
+            continue
+    return {"counts": counts, "total": sum(counts.values())}
 
 @app.get("/api/v1/admin/results/global", dependencies=[Depends(require_role(["administrator", "operator", "user"]))])
 async def admin_get_global_results():
