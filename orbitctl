@@ -29,7 +29,7 @@ if os.name == "posix":
     import grp
     import pwd
 
-VERSION = "2.2.3"
+VERSION = "2.2.4"
 REPO = "ramonromancastro/orbit-server"
 STATE = Path("/etc/orbit-server/installation.json")
 UNIT = Path("/etc/systemd/system/orbit-server.service")
@@ -484,7 +484,7 @@ User=orbit
 Group=orbit
 WorkingDirectory={path}
 EnvironmentFile={config}
-ExecStart={path}/venv/bin/python3 -m gunicorn main:app --workers ${{ORBIT_WORKERS}} --worker-class uvicorn.workers.UvicornWorker --bind ${{ORBIT_HOST}}:${{ORBIT_PORT}} --access-logfile - --error-logfile -
+ExecStart={path}/venv/bin/python3 -m gunicorn main:app --workers ${{ORBIT_WORKERS}} --worker-class orbit_worker.OrbitWorker --bind ${{ORBIT_HOST}}:${{ORBIT_PORT}} --access-logfile - --error-logfile -
 StandardOutput=append:{LOG}/orbit-server.log
 StandardError=append:{LOG}/orbit-error.log
 Restart=always
@@ -498,6 +498,18 @@ PrivateTmp=true
 [Install]
 WantedBy=multi-user.target
 """
+
+def migrate_worker_unit(text):
+    """Change only the known Orbit worker argument, preserving other unit settings."""
+    match = re.search(r"(?m)^ExecStart=(.+)$", text)
+    if not match:
+        fail("Cannot migrate service: ExecStart is missing")
+    command = match.group(1)
+    pattern = r"(?<!\S)(--worker-class(?:=|\s+)|-k\s+)(uvicorn\.workers\.UvicornWorker|orbit_worker\.OrbitWorker)(?=\s|$)"
+    updated, count = re.subn(pattern, lambda m: m.group(1) + "orbit_worker.OrbitWorker", command)
+    if count != 1:
+        fail("Custom service worker detected. Configure ExecStart with orbit_worker.OrbitWorker before updating.")
+    return text[:match.start(1)] + updated + text[match.end(1):]
 
 def firewall(port, owned, enabled=True):
     if not shutil.which("firewall-cmd") or run("systemctl", "is-active", "--quiet", "firewalld", check=False).returncode:
@@ -940,6 +952,18 @@ def provision(args, state, source_dir):
         tag = source_archive(version, stage, source_dir)
         if not (stage / "main.py").is_file() or not (stage / "requirements.txt").is_file():
             fail("Source is missing main.py or requirements.txt")
+        unit_update = None
+        if not installing:
+            original_unit = UNIT.read_text()
+            unit_update = original_unit
+            if (stage / "orbit_worker.py").is_file():
+                unit_update = migrate_worker_unit(unit_update)
+            if path != old_path:
+                unit_update = unit_update.replace(str(old_path) + "/", str(path) + "/")
+                unit_update = re.sub(r"(?m)^(WorkingDirectory|ReadOnlyPaths)=" + re.escape(str(old_path)) + r"$",
+                                     lambda m: m[1] + "=" + str(path), unit_update)
+            if unit_update == original_unit:
+                unit_update = None
         touched = True
         if was_active:
             run("systemctl", "stop", "orbit-server")
@@ -958,11 +982,8 @@ def provision(args, state, source_dir):
         if installing:
             write_file(UNIT, unit_text(path, config), 0o644)
             write_file(ROTATE, f"{LOG}/*.log {{\n    daily\n    rotate 14\n    missingok\n    nocompress\n    notifempty\n    copytruncate\n    create 0640 orbit orbit\n}}\n", 0o644)
-        elif path != old_path:
-            text = UNIT.read_text().replace(str(old_path) + "/", str(path) + "/")
-            text = re.sub(r"(?m)^(WorkingDirectory|ReadOnlyPaths)=" + re.escape(str(old_path)) + r"$",
-                          lambda m: m[1] + "=" + str(path), text)
-            write_file(UNIT, text, 0o644)
+        elif unit_update is not None:
+            write_file(UNIT, unit_update, 0o644)
         permissions(path)
         run("systemctl", "daemon-reload")
         if installing:

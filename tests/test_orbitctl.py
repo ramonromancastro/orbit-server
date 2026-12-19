@@ -254,6 +254,16 @@ class ManagerTests(unittest.TestCase):
         unit = self.manager["unit_text"](Path("/opt/orbit-server"), Path("/etc/default/orbit-server"))
         self.assertIn("${ORBIT_WORKERS}", unit)
         self.assertIn("${ORBIT_PORT}", unit)
+        self.assertIn("orbit_worker.OrbitWorker", unit)
+
+    def test_worker_migration_preserves_custom_settings(self):
+        migrate = self.manager["migrate_worker_unit"]
+        old = "[Service]\nEnvironment=EXTRA=1\nExecStart=/opt/orbit/venv/bin/python -m gunicorn main:app -k uvicorn.workers.UvicornWorker --timeout 90\n"
+        new = migrate(old)
+        self.assertEqual(new, old.replace("uvicorn.workers.UvicornWorker", "orbit_worker.OrbitWorker"))
+        self.assertEqual(migrate(new), new)
+        with self.assertRaises(RuntimeError):
+            migrate("[Service]\nExecStart=/usr/bin/custom-server\n")
 
     def test_update_preserves_unrequested_configuration_and_unit(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -263,13 +273,15 @@ class ManagerTests(unittest.TestCase):
             (path / "main.py").write_text("old")
             config, unit, rotate, state_file = [root / n for n in ("config", "unit", "rotate", "state")]
             config.write_text("# custom\nORBIT_PORT=8000\nORBIT_WORKERS=4\n")
-            unit.write_text("custom unit")
+            old_unit = "[Service]\nEnvironment=EXTRA=1\nExecStart=/opt/orbit/venv/bin/python -m gunicorn main:app --worker-class uvicorn.workers.UvicornWorker --timeout 90\n"
+            unit.write_text(old_unit)
             state = {"installed": True, "install_path": str(path), "config_file": str(config)}
 
             def source(version, stage, source_dir):
                 stage.mkdir()
                 (stage / "main.py").write_text("new")
                 (stage / "requirements.txt").write_text("")
+                (stage / "orbit_worker.py").write_text("")
                 return "v2"
 
             simulated_shutil = Mock(wraps=shutil)
@@ -297,7 +309,7 @@ class ManagerTests(unittest.TestCase):
             self.assertIn("ORBIT_PORT=8080", config.read_text())
             self.assertIn("ORBIT_WORKERS=4", config.read_text())
             self.assertIn("# custom", config.read_text())
-            self.assertEqual(unit.read_text(), "custom unit")
+            self.assertEqual(unit.read_text(), old_unit.replace("uvicorn.workers.UvicornWorker", "orbit_worker.OrbitWorker"))
             self.assertTrue(state_file.exists())
             first_record = json.loads(state_file.read_text())
             self.assertEqual(len(first_record["backup_paths"]), 1)

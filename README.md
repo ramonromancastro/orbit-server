@@ -74,6 +74,8 @@ The installer checks for conflicting paths, service files, configuration, accoun
 
 The manager upgrades pip in the new virtual environment before installing `requirements.txt`. The requirements include minimum versions for pip and setuptools so installation tools are covered by dependency audits. To audit the installed environment without changing it, install `pip-audit` in a separate virtual environment and use `pip-audit --path` with the server environment's `site-packages` directory.
 
+Gunicorn uses `orbit_worker.OrbitWorker` from `orbit_worker.py`. It passes `ORBIT_ROOT_PATH` to Uvicorn, so the public prefix is preserved behind a reverse proxy. An empty value serves Orbit at `/`. On update, `orbitctl` migrates the standard legacy Uvicorn worker in the systemd unit while preserving other settings. If the unit uses a custom worker, the update stops before changing the service; review and migrate its `ExecStart` to `orbit_worker.OrbitWorker` first.
+
 Use `./orbitctl --help` or `./orbitctl install --help` for available options. `--version` and `-v` show the manager version.
 
 Installation and update options include `--path` for the application directory,

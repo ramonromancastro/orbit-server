@@ -90,7 +90,7 @@ CONFIG_METADATA = {
     }
 }
 
-app = FastAPI(title="Orbit Enterprise API", version=APP_VERSION, root_path=os.getenv("ORBIT_ROOT_PATH", ""))
+app = FastAPI(title="Orbit Enterprise API", version=APP_VERSION)
 
 app.add_middleware(
     CORSMiddleware,
