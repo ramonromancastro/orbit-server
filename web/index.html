@@ -180,11 +180,11 @@
                             <span v-show="!isSidebarCollapsed" class="ml-3 font-medium">Security Audit Log</span>
                         </button>
                         <button @click="currentView = 'audit'"
-                                :title="isSidebarCollapsed ? 'Global Execution Audit Log' : ''"
+                                :title="isSidebarCollapsed ? 'Execution Audit Log' : ''"
                                 :class="currentView === 'audit' ? 'bg-indigo-600 text-white font-semibold shadow-sm shadow-indigo-500/20' : 'text-slate-400 hover:bg-slate-800/70 hover:text-white'"
                                 class="w-full flex items-center px-3 py-2.5 rounded-xl text-sm transition">
                             <svg class="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H6a2 2 0 00-2 2v12a2 2 0 002 2h12a2 2 0 002-2V7a2 2 0 00-2-2h-3M9 3h6v4H9zM8 12h8M8 16h8"></path></svg>
-                            <span v-show="!isSidebarCollapsed" class="ml-3 font-medium">Global Execution Audit Log</span>
+                            <span v-show="!isSidebarCollapsed" class="ml-3 font-medium">Execution Audit Log</span>
                         </button>
                     </nav>
                 </div>
@@ -413,12 +413,9 @@
 
                 <!-- GLOBAL EXECUTION AUDIT -->
                 <div v-show="currentView === 'audit'">
-                    <h2 class="text-2xl font-bold text-slate-900 tracking-tight mb-4">Global Execution Audit Log</h2>
+                    <h2 class="text-2xl font-bold text-slate-900 tracking-tight mb-4">Execution Audit Log</h2>
                     <p v-if="!globalTaskResults.length" class="bg-white rounded-xl shadow-sm border border-slate-200/80 p-8 text-center text-sm text-slate-400" role="status">{{ globalResultsState === 'loading' ? 'Loading execution history…' : globalResultsState === 'error' ? 'Unable to load execution history' : 'No executions to display' }}</p>
                     <div v-if="globalTaskResults.length > 0" class="mt-6 bg-white rounded-xl shadow-sm border border-slate-200/80 overflow-hidden w-full">
-                        <div class="px-5 py-4 border-b border-slate-100">
-                            <h3 class="text-sm font-semibold uppercase tracking-wider text-slate-700">Global Execution Audit Log</h3>
-                        </div>
                         <table class="min-w-full divide-y divide-slate-100 text-left">
                             <thead class="bg-slate-50/60 font-semibold text-slate-500 uppercase text-xs">
                                 <tr>
